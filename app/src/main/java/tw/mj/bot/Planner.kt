@@ -1,329 +1,258 @@
 package tw.mj.bot
 
-import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.Color
-import android.graphics.Paint
 import kotlin.math.abs
 
 /**
- * 托盤規則：點一張可點的牌 → 進托盤；托盤裡有同種牌就一起消掉。
- * 托盤 4 格，第 4 格被不同的牌塞滿就輸，所以單牌最多只能同時放 3 張。
+ * 托盤規則（Vita 麻將「托盤」關卡，已由 log 驗證）：點一張可點的牌 → 進托盤；托盤裡有「同一種」牌就一起消掉。
+ * 托盤 4 格，第 4 格被不同的牌塞滿就輸（Out of space），所以同時最多只能放 3 張單牌。
+ * 一張牌可點 = 沒有被壓住，而且左右至少一邊沒有相鄰的牌。
  *
- * 1. 圖庫：每看到一張完整的牌，就記下它的牌面（重開關卡也保留，牌的圖案不會變）。
- * 2. 被壓住的牌：只拿「看得到的那一塊」和圖庫比對，猜出是哪一種。
- * 3. 往後模擬幾步（DFS）：拿掉壓在上面的牌 → 下面的牌變可點；拿掉左右鄰居 → 被夾住的牌變可點。
- *    挑「消掉最多對、托盤留最少單牌」的第一步。
+ * v2.0 的「沒有步可走」分成四種，只有第一種才可能導致重開：
+ *  1. [Status.NO_SAFE_MOVE]：托盤已有 3 張單牌，而所有可點的牌都「確定」辨識、且沒有一張能配托盤
+ *     → 規則上已經沒有不輸的步（再點任何一張都會塞滿）。這個判斷不靠搜尋，是直接由規則推得的。
+ *  2. 搜尋深度／節點／時間用完：搜尋只用來「挑哪一步比較好」，用完時仍回傳目前最好的一步（[Plan.truncated]），
+ *     絕不會因此宣告死局。
+ *  3. [Status.RECHECK] / [Status.PROBE]：有可點的牌辨識不確定 → 先重新截圖辨識；托盤 ≤ 2 張時點一張不確定的
+ *     牌是安全的（最多變 3 張），可藉此讓它進托盤、從托盤再辨識一次。
+ *  4. 規劃本身出錯（例外）：BotService 記錄並重試，不當成死局。
+ *
+ * 舊版（v1.x）把「圖庫還沒學到」「同一張牌被拆成兩種」「漏偵測上層牌」都變成「沒有不會塞滿托盤的步」，
+ * 連續 3 次就重開；log 中 200 多次重開大多屬於這類。
  */
-class Plan(val tile: Tile?, val type: Int, val why: String, val detail: String)
+enum class Status { MATCH, PAIR, PLACE, PROBE, RECHECK, NO_SAFE_MOVE, NO_TILES }
+
+class Plan(
+    val status: Status,
+    val tile: Tile?,
+    val type: Int,
+    val why: String,
+    val detail: String,
+    val nodes: Int = 0,
+    val truncated: Boolean = false,
+    /** 規劃採用的托盤內容（已和 bot 自己的記錄核對） */
+    val tray: List<Int> = emptyList()
+) {
+    val isTap: Boolean get() = tile != null
+}
 
 object Planner {
-    private const val SLOTS = 4
+    const val SLOTS = 4
     private const val DEPTH = 8
-    private const val NODE_CAP = 350_000
-    // 被遮住的牌只供前瞻搜尋使用；猜錯的代價遠高於少看幾步，因此比完整牌更嚴格。
-    private const val GUESS_MAX = 19f
-    private const val GUESS_MARGIN = 8f
-    private const val NEW_CONFIRM = 12f
+    private const val NODE_CAP = 200_000
+    private const val TIME_MS = 300L
+    /** 連續幾次不確定後才「探測」（點一張不確定的牌） */
+    const val RECHECKS_BEFORE_PROBE = 2
 
-    /** 同類牌保留多個乾淨樣本，避免單一截圖的陰影或裁切主導之後的比對。 */
-    private class LibEntry(val type: Int, val sym: Feat, val face: IntArray) {
-        val samples = arrayListOf(sym)
-    }
-    private val lib = ArrayList<LibEntry>()
-
-    val libSize: Int get() = lib.size
-
-    fun resetLibrary() = synchronized(lib) {
-        lib.clear()
-        pending.clear()
-        pendingNext.clear()
-    }
-
-    /** 圖庫縮圖表（匯出 log 時一起存，方便核對種類有沒有分錯）。 */
-    fun libSheet(): Bitmap? = synchronized(lib) {
-        if (lib.isEmpty()) return null
-        val sc = 3; val cw = Vision.GW * sc; val ch = Vision.GH * sc + 30
-        val cols = 8; val rows = (lib.size + cols - 1) / cols
-        val b = Bitmap.createBitmap(cols * cw, rows * ch, Bitmap.Config.ARGB_8888)
-        val c = Canvas(b)
-        c.drawColor(Color.DKGRAY)
-        val p = Paint().apply { color = Color.WHITE; textSize = 24f; isAntiAlias = true }
-        for ((k, e) in lib.withIndex()) {
-            val ox = (k % cols) * cw; val oy = (k / cols) * ch
-            for (y in 0 until Vision.GH) for (x in 0 until Vision.GW) {
-                val o = (y * Vision.GW + x) * 3
-                if (o + 2 >= e.face.size) continue
-                val col = Color.rgb(e.face[o], e.face[o + 1], e.face[o + 2])
-                for (dy in 0 until sc) for (dx in 0 until sc) b.setPixel(ox + x * sc + dx, oy + y * sc + dy, col)
-            }
-            c.drawText("#${e.type}", ox + 4f, oy + Vision.GH * sc + 24f, p)
-        }
-        b
-    }
-
-    private fun overlap(a: Tile, b: Tile) = a.l < b.r && b.l < a.r && a.t < b.b && b.t < a.b
-
-    /** 待確認的新種類：同一位置連續兩次分析都看到一樣的圖案才加入圖庫（排除消除特效、教學文字蓋住的畫面） */
-    private var pending = ArrayList<Tile>()
-    private var pendingNext = ArrayList<Tile>()
-
-    private fun dist(e: LibEntry, f: Feat): Float = e.samples.minOf { Vision.dist(it, f) }
-
-    private data class Nearest(val type: Int, val distance: Float, val runnerUp: Float)
+    class TrayRead(val types: List<Int>, val unknown: Int, val note: String)
 
     /**
-     * 最近類別不足以代表「同一張牌」：三筒和五筒都可能以同一個類別為最近。
-     * 除了絕對距離，也要求和第二名有足夠差距；否則回傳 null，讓規劃器保守停下。
+     * 托盤內容：畫面辨識（SURE 的格子）與 bot 自己的記錄互相核對。
+     * - 記錄張數 = 畫面張數，且每個畫面 SURE 的格子都與記錄一致 → 用記錄（也補上畫面不確定的格子）。
+     * - 有 SURE 的格子與記錄不一致 → 以畫面為準（記錄出錯，例如點擊結果判讀錯）。
+     * - 沒有可用記錄 → 畫面；不確定的格子記為未知（佔一格、不能配）。
      */
-    private fun uniqueMatch(f: Feat): Nearest? {
-        var best = Float.MAX_VALUE; var type = -1; var second = Float.MAX_VALUE
-        for (e in lib) {
-            val d = dist(e, f)
-            if (d < best) { second = best; best = d; type = e.type }
-            else if (d < second) second = d
+    fun readTray(tray: List<TileBank.Recog>, model: List<Int>?): TrayRead {
+        val vis = tray.map { if (it.sure) TileBank.canonical(it.cls) else -1 }
+        if (model != null && model.size == tray.size) {
+            val m = model.map { TileBank.canonical(it) }
+            // 托盤會依放入順序排列；但同種消除後會往左補，因此用多重集合比較
+            val left = m.toMutableList()
+            var conflict = false
+            for (v in vis) if (v >= 0) { if (!left.remove(v)) conflict = true }
+            if (!conflict) return TrayRead(m, 0, "記錄")
+            return TrayRead(vis, vis.count { it < 0 }, "畫面（記錄 $m 不符）")
         }
-        if (type < 0 || best >= Vision.MATCH) return null
-        if (second < Float.MAX_VALUE && second - best < Vision.MATCH_MARGIN) return null
-        return Nearest(type, best, second)
+        return TrayRead(vis, vis.count { it < 0 }, if (model == null) "畫面" else "畫面（記錄 ${model.size} 張≠畫面 ${tray.size} 張）")
     }
 
-    /** 只用於 log，保留最接近的候選，即使它還不夠可信。 */
-    private fun nearest(f: Feat): Nearest {
-        var best = Float.MAX_VALUE; var type = -1; var second = Float.MAX_VALUE
-        for (e in lib) {
-            val d = dist(e, f)
-            if (d < best) { second = best; best = d; type = e.type }
-            else if (d < second) second = d
-        }
-        return Nearest(type, best, second)
-    }
-
-    private fun remember(e: LibEntry, f: Feat) {
-        // 收集有限個互補樣本；非常接近的連續畫面不重複存，避免圖庫越跑越大。
-        if (e.samples.size < 8 && e.samples.all { Vision.dist(it, f) > 5f }) e.samples.add(f)
-    }
-
-    /** 完整的牌 → 圖庫種類；沒見過的要連續兩次看到才新增，這一輪回傳 -1（不參與規劃）。 */
-    private fun libType(t: Tile): Int {
-        val f = t.feat ?: return -1
-        val hit = uniqueMatch(f)
-        if (hit != null) {
-            lib.firstOrNull { it.type == hit.type }?.let { remember(it, f) }
-            return hit.type
-        }
-        pendingNext.add(t)
-        // 同一畫面連續兩輪都看見的未知圖案，才建立新類別。這避免消除特效、
-        // 被遮住的半張牌或陰影被永久寫進圖庫。
-        val seen = pending.any { it.near(t) && Vision.dist(it.feat, f) < NEW_CONFIRM }
-        if (!seen) return -1
-        val id = lib.size
-        lib.add(LibEntry(id, f, t.face))
-        return id
-    }
-
-    /** 被壓住的牌：只比對看得到的格子。回傳 (種類, 距離)，猜不出來回傳 -1。 */
-    private fun guess(t: Tile): Pair<Int, Float> {
-        val cells = t.vis.count { it }
-        if (cells < 0.2f * t.vis.size || t.face.isEmpty()) return -1 to 0f
-        var b1 = Float.MAX_VALUE; var t1 = -1; var b2 = Float.MAX_VALUE
-        for (e in lib) {
-            if (e.face.size != t.face.size) continue
-            var s = 0L
-            for (c in t.vis.indices) {
-                if (!t.vis[c]) continue
-                val o = c * 3
-                s += abs(t.face[o] - e.face[o]) + abs(t.face[o + 1] - e.face[o + 1]) + abs(t.face[o + 2] - e.face[o + 2])
-            }
-            val d = s.toFloat() / (cells * 3)
-            if (d < b1) { b2 = b1; b1 = d; t1 = e.type } else if (d < b2) b2 = d
-        }
-        return if (t1 >= 0 && b1 < GUESS_MAX && b2 - b1 >= GUESS_MARGIN) t1 to b1 else -1 to b1
-    }
-
-    /**
-     * @param trayModel bot 自己記錄的托盤內容（每次點牌後更新）；張數和畫面上一致時優先採用，
-     *                  因為托盤的牌比較小，用畫面比對容易認錯。
-     */
-    fun plan(a: Analysis, black: List<Tile>, trayModel: List<Int>?): Plan = synchronized(lib) {
-        val tiles = a.tiles.take(63)
+    fun plan(rf: RecFrame, black: List<Tile>, trayModel: List<Int>?, rechecks: Int): Plan {
+        val t0 = System.currentTimeMillis()
+        val tiles = rf.a.tiles.take(63)
         val n = tiles.size
+        val unit = rf.a.unit
+        val type = IntArray(n) { rf.type[it] }
+        val tr = readTray(rf.tray, trayModel)
+        val tray = tr.types
 
-        // 1. 種類：完整的牌查圖庫；被壓住的牌用部分比對猜
-        val type = IntArray(n) { -1 }
-        val guessed = BooleanArray(n)
-        pendingNext = ArrayList()
-        for (i in 0 until n) if (!tiles[i].covered) type[i] = libType(tiles[i])
-        pending = pendingNext
-        val guessLog = StringBuilder()
-        for (i in 0 until n) if (tiles[i].covered) {
-            val (g, d) = guess(tiles[i])
-            if (g >= 0) { type[i] = g; guessed[i] = true; guessLog.append(" (${tiles[i].l},${tiles[i].t})=#$g/%.0f".format(d)) }
-        }
-
-        val trayVision = ArrayList<Int>()
-        val trayLog = StringBuilder()
-        for ((k, s) in a.tray.withIndex()) {
-            val close = nearest(s.feat)
-            val hit = uniqueMatch(s.feat)
-            val t = hit?.type ?: 1000 + k
-            if (hit != null) {
-                trayLog.append(" 第${s.index + 1}格→#${hit.type}/%.1f".format(hit.distance))
-            } else {
-                val cand = if (close.type >= 0) "#${close.type}/%.1f".format(close.distance) else "無樣本"
-                trayLog.append(" 第${s.index + 1}格→?($cand)")
-            }
-            // 不確定的托盤牌一律視為不同種類。舊版會把兩張「看起來有點像」
-            // 的小圖示當成同類，接著誤以為下一張可以配對。
-            trayVision.add(t)
-        }
-        val useModel = trayModel != null && trayModel.size == a.tray.size
-        val tray: List<Int> = if (useModel) trayModel!! else trayVision
-
-        // 2. 左右相鄰關係
-        val pitch = a.unit * 1.18f
+        // ---- 左右相鄰關係
+        val pitch = unit * Vision.PITCH
         val leftN = Array(n) { ArrayList<Int>() }
         val rightN = Array(n) { ArrayList<Int>() }
         for (i in 0 until n) for (j in 0 until n) {
-            if (i == j || abs(tiles[i].t - tiles[j].t) > 0.35f * a.unit) continue
+            if (i == j || abs(tiles[i].t - tiles[j].t) > 0.35f * unit) continue
             val dx = (tiles[i].l - tiles[j].l).toFloat()
-            if (abs(dx - pitch) < 0.3f * a.unit) leftN[i].add(j)
-            if (abs(-dx - pitch) < 0.3f * a.unit) rightN[i].add(j)
+            if (abs(dx - pitch) < 0.2f * unit) leftN[i].add(j)
+            if (abs(-dx - pitch) < 0.2f * unit) rightN[i].add(j)
         }
         val locked = BooleanArray(n) { i -> black.any { it.near(tiles[i]) } }
-        // 只把確實列為某張牌 coverer 的移除算成「解鎖」，不能以矩形碰到就加分。
         val reveal = IntArray(n) { i -> tiles.indices.count { j -> i in tiles[j].coverers } }
+        val coverersIn = Array(n) { i -> tiles[i].coverers.filter { it < n } }
+        val coverOk = BooleanArray(n) { i -> !tiles[i].coverUnknown && tiles[i].coverers.all { it < n } }
 
         fun bit(i: Int) = 1L shl i
-        fun isFree(i: Int, rem: Long): Boolean {
+        /** 規則上可點（不管認不認得） */
+        fun open(i: Int, rem: Long): Boolean {
             val t = tiles[i]
-            if (rem and bit(i) != 0L || locked[i] || type[i] < 0) return false
+            if (rem and bit(i) != 0L || locked[i]) return false
             if (t.covered) {
-                // 壓在上面的牌都要能偵測到、而且都被拿掉
-                if (t.coverers.isEmpty() || t.coverers.any { it >= n || rem and bit(it) == 0L }) return false
+                if (!coverOk[i] || coverersIn[i].isEmpty() || coverersIn[i].any { rem and bit(it) == 0L }) return false
             }
             if (!t.sideLocked) return true
             val lOpen = leftN[i].isNotEmpty() && leftN[i].all { rem and bit(it) != 0L }
             val rOpen = rightN[i].isNotEmpty() && rightN[i].all { rem and bit(it) != 0L }
             return lOpen || rOpen
         }
+        fun isFree(i: Int, rem: Long) = type[i] >= 0 && open(i, rem)
 
-        /** 只判斷遊戲規則是否允許點；供圖庫尚未學到新牌時安全地蒐集樣本。 */
-        fun physicallyFree(i: Int): Boolean {
-            val t = tiles[i]
-            if (locked[i] || t.covered) return false
-            return !t.sideLocked
+        // 盤面上每種牌還剩幾張「已知」（可點或猜到的），用來評估托盤單牌的風險
+        val knownCount = HashMap<Int, Int>()
+        for (i in 0 until n) if (type[i] >= 0) knownCount[type[i]] = (knownCount[type[i]] ?: 0) + 1
+
+        fun trayPenalty(trs: IntArray, rem: Long): Float {
+            var p = trs.size * 3f
+            if (trs.size >= SLOTS - 1) p += 6f
+            for (ty in trs) {
+                if (ty < 0) { p += 3f; continue }
+                var left = 0
+                for (i in 0 until n) if (type[i] == ty && rem and bit(i) == 0L) left++
+                if (left == 0) p += 3f           // 畫面上看不到它的另一半：短期內只能佔位
+            }
+            return p
         }
 
-        fun eval(tr: List<Int>, pairs: Int, rev: Int): Float {
-            // 消掉一對的價值要遠大於「可能解鎖一張牌」。否則 DFS 容易為了
-            // 短期解鎖去累積沒有後續的單牌。
-            var v = pairs * 28f - tr.size * 8f + rev * 1.5f
-            if (tr.size >= SLOTS - 1) v -= 16f
-            return v
+        fun trayKey(trs: IntArray): Long {
+            val s = trs.sortedArray(); var k = s.size.toLong()
+            for (v in s) k = k * 1_000_003L + (v + 7)
+            return k
         }
 
+        // ---- 搜尋：V(s,d) = max( -托盤風險(s), max_m [ 得分(m) + V(s',d-1) ] )，以 (已拿走的牌, 托盤, 剩餘深度) 記憶化
+        val memo = HashMap<Long, Float>()
         var nodes = 0
-        fun dfs(rem: Long, tr: List<Int>, depth: Int, pairs: Int, rev: Int): Float {
+        var truncated = false
+        fun dfs(rem: Long, trs: IntArray, depth: Int): Float {
             nodes++
-            var best = eval(tr, pairs, rev)
-            if (depth == 0 || nodes > NODE_CAP) return best
+            val base = -trayPenalty(trs, rem)
+            if (depth == 0) return base
+            if (nodes > NODE_CAP || (nodes and 1023) == 0 && System.currentTimeMillis() - t0 > TIME_MS) { truncated = true; return base }
+            val key = (rem * 0x9E3779B97F4A7C15uL.toLong()) xor (trayKey(trs) * 31L) xor depth.toLong()
+            memo[key]?.let { return it }
+            var best = base
+            val triedType = HashSet<Long>()
             for (i in 0 until n) {
                 if (!isFree(i, rem)) continue
-                val idx = tr.indexOf(type[i])
+                // 同種、而且拿掉後解鎖效果相同的牌，結果相同：只試一次
+                val sig = type[i].toLong() * 1_000_003L + (if (reveal[i] == 0 && leftN[i].isEmpty() && rightN[i].isEmpty()) 0L else i + 1L)
+                if (!triedType.add(sig)) continue
+                val idx = trs.indexOf(type[i])
                 val v = if (idx >= 0) {
-                    val nt2 = tr.toMutableList().also { it.removeAt(idx) }
-                    dfs(rem or bit(i), nt2, depth - 1, pairs + 1, rev + reveal[i])
+                    val nt = IntArray(trs.size - 1); var k = 0
+                    for (q in trs.indices) if (q != idx) nt[k++] = trs[q]
+                    10f + 0.5f * reveal[i] + dfs(rem or bit(i), nt, depth - 1)
                 } else {
-                    if (tr.size >= SLOTS - 1) continue          // 會塞滿托盤 → 輸
-                    dfs(rem or bit(i), tr + type[i], depth - 1, pairs, rev + reveal[i])
+                    if (trs.size >= SLOTS - 1) continue          // 會塞滿托盤 → 輸
+                    0.5f * reveal[i] + dfs(rem or bit(i), trs + type[i], depth - 1)
                 }
                 if (v > best) best = v
             }
+            memo[key] = best
             return best
         }
 
-        // 3. 第一步只能是現在就能點的牌（被壓住的牌 rem=0 時不會是 free）
-        var bestI = -1
-        var bestV = -Float.MAX_VALUE
-        var bestMatch = false
-        val cands = ArrayList<Triple<Int, Float, Boolean>>()
-        // 盤面上現在就能拿的同類牌是零風險配對：第一張進托盤後，第二張可立刻
-        // 消除。舊 DFS 會把它和未知單牌評成接近分數，導致托盤累積無關的三種類。
+        val trayArr = tray.toIntArray()
         val freeSame = IntArray(n)
-        val knownCount = HashMap<Int, Int>()
-        for (i in 0 until n) if (type[i] >= 0) knownCount[type[i]] = (knownCount[type[i]] ?: 0) + 1
-        for (i in 0 until n) if (type[i] >= 0 && isFree(i, 0L)) {
-            for (j in 0 until n) if (i != j && type[j] == type[i] && isFree(j, 0L)) freeSame[i]++
-        }
+        for (i in 0 until n) if (isFree(i, 0L)) for (j in 0 until n) if (i != j && type[j] == type[i] && isFree(j, 0L)) freeSame[i]++
+
+        class Cand(val i: Int, val v: Float, val match: Boolean, val pair: Boolean)
+        val cands = ArrayList<Cand>()
         for (i in 0 until n) {
             if (!isFree(i, 0L)) continue
-            val idx = tray.indexOf(type[i])
-            val v: Float
-            if (idx >= 0) {
-                val nt2 = tray.toMutableList().also { it.removeAt(idx) }
-                v = dfs(bit(i), nt2, DEPTH - 1, 1, reveal[i]) + 0.01f
+            val idx = trayArr.indexOf(type[i])
+            val v = if (idx >= 0) {
+                val nt = trayArr.filterIndexed { q, _ -> q != idx }.toIntArray()
+                10f + 0.5f * reveal[i] + dfs(bit(i), nt, DEPTH - 1)
             } else {
-                if (tray.size >= SLOTS - 1) continue
-                v = dfs(bit(i), tray + type[i], DEPTH - 1, 0, reveal[i])
+                if (trayArr.size >= SLOTS - 1) continue
+                0.5f * reveal[i] + dfs(bit(i), trayArr + type[i], DEPTH - 1)
             }
-            // 先消托盤、再啟動盤面上「現在就確定可配」的一對。這些加分只會
-            // 給 uniqueMatch 通過的牌，不會因為模糊辨識而硬湊配對。
-            val pairBonus = when {
-                idx >= 0 -> 10_000f
-                tray.isEmpty() && freeSame[i] > 0 -> 1_000f
-                else -> 0f
-            }
-            // 沒有同類線索的單牌只有在它能帶來更好的 DFS 解鎖時才會勝出。
-            val orphanPenalty = if (idx < 0 && (knownCount[type[i]] ?: 0) <= 1) 6f else 0f
-            val scored = v + pairBonus - orphanPenalty
-            cands.add(Triple(i, scored, idx >= 0))
-            if (scored > bestV) { bestV = scored; bestI = i; bestMatch = idx >= 0 }
+            cands.add(Cand(i, v, idx >= 0, idx < 0 && freeSame[i] > 0))
         }
+        // 分數相近時：配托盤 > 盤面成對的第一張 > 放單牌；再比解鎖數
+        val best = cands.maxWithOrNull(compareBy<Cand>({ it.v }).thenBy { if (it.match) 2 else if (it.pair) 1 else 0 }.thenBy { reveal[it.i] })
+            ?.let { b -> cands.filter { it.v >= b.v - 0.6f }.maxWithOrNull(compareBy<Cand>({ if (it.match) 2 else if (it.pair) 1 else 0 }, { it.v }, { reveal[it.i] })) }
 
-        // ---- log 用的詳細資訊 ----
+        // ---- log 用的詳細資訊
         val d = StringBuilder()
-        d.append("  托盤：畫面=$trayVision").append(if (trayModel != null) " 記錄=$trayModel" else "")
-            .append(if (useModel) " (採用記錄)" else " (採用畫面)").append(trayLog).append('\n')
+        d.append("  托盤（${tr.note}）：").append(tray.joinToString(",", "[", "]") { TileBank.name(it) })
+            .append(" 畫面：").append(rf.tray.joinToString(" ") { it.toString() }).append('\n')
         d.append("  牌（狀態 種類 座標）：")
         for (i in 0 until n) {
             val t = tiles[i]
             val st = when { locked[i] -> "鎖"; t.covered -> "壓"; t.sideLocked -> "夾"; else -> "可" }
-            val ty = when { type[i] < 0 -> "?"; guessed[i] -> "#${type[i]}猜"; else -> "#${type[i]}" }
+            val r = rf.rec[i]
+            val ty = when {
+                type[i] >= 0 -> TileBank.name(type[i]) + if (rf.guessed[i]) "猜" else ""
+                r == null -> "?"
+                else -> "?" + TileBank.name(r.cls) + "/%.0f".format(r.d1)
+            }
             d.append(" $st$ty(${t.l},${t.t})")
-            if (t.covered) d.append("[壓於").append(t.coverers.joinToString(",") { "${tiles.getOrNull(it)?.l},${tiles.getOrNull(it)?.t}" }).append("]")
+            if (t.covered && t.coverers.isNotEmpty()) d.append("[壓於").append(t.coverers.joinToString(",") { "${tiles.getOrNull(it)?.l},${tiles.getOrNull(it)?.t}" }).append("]")
+            if (t.coverUnknown) d.append("[壓於?]")
         }
         d.append('\n')
-        if (guessLog.isNotEmpty()) d.append("  部分比對（座標=種類/距離）：").append(guessLog).append('\n')
-        // 每種牌：場上張數 / 可點張數
         val byType = HashMap<Int, IntArray>()
-        for (i in 0 until n) if (type[i] >= 0) {
-            val c = byType.getOrPut(type[i]) { IntArray(2) }
-            c[0]++; if (isFree(i, 0L)) c[1]++
-        }
-        d.append("  種類統計（種類:看得到/可點）：").append(byType.entries.sortedBy { it.key }.joinToString(" ") { "#${it.key}:${it.value[0]}/${it.value[1]}" }).append('\n')
-        d.append("  候選（評分）：").append(cands.sortedByDescending { it.second }.take(5).joinToString(" ") {
-            "(${tiles[it.first].l},${tiles[it.first].t})#${type[it.first]}${if (it.third) "配" else "放"}=%.1f".format(it.second)
-        }).append(" 搜尋節點=$nodes 圖庫=${lib.size}")
+        for (i in 0 until n) if (type[i] >= 0) { val c = byType.getOrPut(type[i]) { IntArray(2) }; c[0]++; if (isFree(i, 0L)) c[1]++ }
+        d.append("  種類統計（種類:看得到/可點）：").append(byType.entries.sortedBy { it.key }.joinToString(" ") { "${TileBank.name(it.key)}:${it.value[0]}/${it.value[1]}" }).append('\n')
+        val ms = System.currentTimeMillis() - t0
+        d.append("  候選（評分）：").append(cands.sortedByDescending { it.v }.take(5).joinToString(" ") {
+            "(${tiles[it.i].l},${tiles[it.i].t})${TileBank.name(type[it.i])}${if (it.match) "配" else if (it.pair) "對" else "放"}=%.1f".format(it.v)
+        }).append(" 搜尋節點=$nodes 記憶=${memo.size}${if (truncated) "（達上限，取目前最佳）" else ""} ${ms}ms")
 
-        if (bestI < 0) {
-            // 新關卡第一、二張牌仍在等圖庫的兩幀確認時，舊版會把它們全排除，
-            // 即使托盤是空的也宣告無解。托盤空時任取一張可點的新牌不可能塞滿，
-            // 可安全地讓下一幀取得第二個樣本並建立種類；托盤有牌時不冒險猜。
-            if (tray.isEmpty()) {
-                val probe = (0 until n).firstOrNull { type[it] < 0 && physicallyFree(it) }
-                if (probe != null) {
-                    d.append("\n  圖庫學習：托盤為空，安全取樣可點未知牌")
-                    return Plan(tiles[probe], -1, "圖庫學習：安全取樣未知牌", d.toString())
-                }
-            }
-            return Plan(null, -1, "沒有不會塞滿托盤的步", d.toString())
+        if (best != null) {
+            val i = best.i
+            val st = if (best.match) Status.MATCH else if (best.pair) Status.PAIR else Status.PLACE
+            val why = when (st) {
+                Status.MATCH -> "配托盤 ${TileBank.name(type[i])}"
+                Status.PAIR -> "盤面成對（第一張）${TileBank.name(type[i])}"
+                else -> "放入托盤 ${TileBank.name(type[i])}"
+            } + " 評分=%.1f".format(best.v)
+            return Plan(st, tiles[i], type[i], why, d.toString(), nodes, truncated, tray)
         }
-        val why = when {
-            bestMatch -> "配托盤 #${type[bestI]}"
-            tray.isEmpty() && freeSame[bestI] > 0 -> "盤面成對（優先）#${type[bestI]}"
-            else -> "放入托盤 #${type[bestI]}"
-        } + " 評分=%.1f".format(bestV)
-        return Plan(tiles[bestI], type[bestI], why, d.toString())
+
+        // ---- 沒有「已知且安全」的步：分清楚原因
+        val physFree = (0 until n).filter { open(it, 0L) }
+        val uncertain = physFree.filter { type[it] < 0 && rf.rec[it] != null && tiles[it].face?.full == true }
+        if (physFree.isEmpty()) {
+            d.append("\n  沒有偵測到可點的牌（牌=$n）")
+            return Plan(if (n == 0) Status.NO_TILES else Status.RECHECK, null, -1, "沒有可點的牌，重新截圖", d.toString(), nodes, truncated, tray)
+        }
+        if (uncertain.isNotEmpty()) {
+            d.append("\n  不確定的可點牌：").append(uncertain.joinToString(" ") { "(${tiles[it].l},${tiles[it].t})${rf.rec[it]}" })
+            if (rechecks < RECHECKS_BEFORE_PROBE)
+                return Plan(Status.RECHECK, null, -1, "可點的牌辨識不確定，重新辨識（第 ${rechecks + 1} 次）", d.toString(), nodes, truncated, tray)
+            if (tray.size <= SLOTS - 2) {
+                // 托盤 ≤ 2 張：放入一張未知牌最多變 3 張，不會輸；進托盤後可再辨識一次
+                val p = uncertain.minByOrNull { rf.rec[it]!!.d1 }!!
+                return Plan(Status.PROBE, tiles[p], -1, "探測：托盤 ${tray.size} 張，安全放入不確定的牌 ${rf.rec[p]}", d.toString(), nodes, truncated, tray)
+            }
+            // 托盤已 3 張：除了配對以外任何一步都會輸（等同重開）。若有不確定的牌「可能」是托盤裡的某一種，
+            // 點它不會比重開更差，而猜對就能繼續。
+            val plaus = uncertain.filter { rf.rec[it]!!.let { r -> TileBank.canonical(r.cls) in tray || TileBank.canonical(r.second) in tray } }
+            val p = plaus.minByOrNull { rf.rec[it]!!.d1 }
+            if (p != null) return Plan(Status.PROBE, tiles[p], TileBank.canonical(rf.rec[p]!!.cls),
+                "最後手段：托盤已滿 3 張，點可能配對的不確定牌 ${rf.rec[p]}（不配就等同重開）", d.toString(), nodes, truncated, tray)
+            return Plan(Status.NO_SAFE_MOVE, null, -1, "沒有不會塞滿托盤的步（不確定的牌都不像托盤裡的牌）", d.toString(), nodes, truncated, tray)
+        }
+        if (tr.unknown > 0 && trayArr.size >= SLOTS - 1) {
+            // 托盤裡有看不清的牌：它可能和某張可點的牌同種。重新辨識托盤，不要急著重開。
+            if (rechecks < RECHECKS_BEFORE_PROBE + 2)
+                return Plan(Status.RECHECK, null, -1, "托盤有 ${tr.unknown} 格辨識不確定，重新辨識", d.toString(), nodes, truncated, tray)
+        }
+        if (trayArr.size < SLOTS - 1) {
+            // 托盤還有空間，卻沒有任何可點的牌有可比對的牌面（特效、彈窗遮住…）：不是死局
+            return Plan(Status.RECHECK, null, -1, "可點的牌沒有可比對的牌面，重新截圖", d.toString(), nodes, truncated, tray)
+        }
+        return Plan(Status.NO_SAFE_MOVE, null, -1,
+            "沒有不會塞滿托盤的步（托盤 3 張單牌，可點的 ${physFree.size} 張都確定且無法配對）", d.toString(), nodes, truncated, tray)
     }
 }

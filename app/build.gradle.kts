@@ -11,11 +11,23 @@ android {
         minSdk = 30
         targetSdk = 34
         versionCode = 7
-        versionName = "1.6"
+        versionName = "2.0"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
+    // 單元測試（JVM）：辨識／規劃的回歸測試直接讀 src/test/resources 的實機截圖。
+    // 重播整份 log：./gradlew :app:testDebugUnitTest --tests '*ReplayLogTest*' -Dreplay=<解壓縮的 log 資料夾>
+    testOptions {
+        unitTests.all {
+            it.systemProperty("replay", System.getProperty("replay") ?: "")
+            it.maxHeapSize = "2g"
+        }
+    }
+}
+
+dependencies {
+    testImplementation("junit:junit:4.13.2")
 }

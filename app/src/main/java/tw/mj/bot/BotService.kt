@@ -19,11 +19,14 @@ import android.view.WindowManager.LayoutParams
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 
 class BotService : AccessibilityService() {
 
     @Volatile private var running = false
+    /** v2.0：每次按 ▶ 都是新的一代；舊的迴圈發現代數不同就結束（舊版快速 ■▶ 會讓兩個迴圈同時點擊）。 */
+    private val loopGen = AtomicInteger(0)
     private var btn: TextView? = null
     private val main = Handler(Looper.getMainLooper())
     private val exec = Executors.newSingleThreadExecutor()
@@ -33,7 +36,18 @@ class BotService : AccessibilityService() {
     override fun onServiceConnected() {
         Logger.init(this)
         ads = AdCloser(this)
+        loadBank()
         addOverlay()
+    }
+
+    private fun loadBank() {
+        try {
+            assets.open("tiles.bin").use { TileBank.load(it) }
+            Logger.log("圖庫：內建 ${TileBank.bankClasses} 種牌（v${BuildInfo.VERSION}）")
+        } catch (e: Throwable) {
+            // 沒有內建圖庫仍可運作：所有牌面都會走線上學習（舊版行為，但不會串接合併）
+            Logger.log("圖庫載入失敗：$e → 只用線上學習")
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -46,7 +60,9 @@ class BotService : AccessibilityService() {
 
     override fun onDestroy() {
         running = false
+        loopGen.incrementAndGet()
         btn?.let { runCatching { (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(it) } }
+        exec.shutdownNow()
         super.onDestroy()
     }
 
@@ -102,28 +118,30 @@ class BotService : AccessibilityService() {
     private fun toggle() {
         if (running) {
             running = false
+            loopGen.incrementAndGet()
             setBtn("▶")
             Logger.log("=== 手動停止")
             setRecording(false)
             finishRecording(true, "stop")
         } else {
             running = true
+            val gen = loopGen.incrementAndGet()
             setBtn("■")
-            Logger.log("===== 開始 =====")
-            Thread {
-                runCatching { loop() }.onFailure {
+            Logger.log("===== 開始 ===== v${BuildInfo.VERSION}")
+            Thread({
+                runCatching { loop(gen) }.onFailure {
                     Logger.log("例外：" + it.stackTraceToString())
                     toast("例外：${it.javaClass.simpleName}: ${it.message}")
                 }
-                running = false
-                setBtn("▶")
-            }.start()
+                if (loopGen.get() == gen) { running = false; setBtn("▶") }
+            }, "bot-loop-$gen").start()
         }
     }
 
     private fun stop(reason: String) {
         Logger.log("=== 停止：$reason")
         running = false
+        loopGen.incrementAndGet()
         setRecording(false)
         finishRecording(true, "stop")
         toast("停止：$reason")
@@ -203,16 +221,7 @@ class BotService : AccessibilityService() {
         }.start()
     }
 
-    /** 畫面來源：有開螢幕擷取（MediaProjection）就用它，沒有就用無障礙截圖。 */
-    private fun grabFull(): Bitmap? {
-        val cap = CaptureService.instance
-        if (cap != null) {
-            val img = cap.grab() ?: return null
-            return Bitmap.createBitmap(img.px, img.w, img.h, Bitmap.Config.ARGB_8888)
-        }
-        return capture()
-    }
-
+    /** 全螢幕畫面：有開螢幕擷取（MediaProjection）就用它，沒有就用無障礙截圖。 */
     private fun fullImg(): Img? {
         CaptureService.instance?.grab()?.let { return it }
         val b = capture() ?: return null
@@ -223,24 +232,23 @@ class BotService : AccessibilityService() {
         return img
     }
 
-    private class Shot(val small: Bitmap, val k: Float)
+    /** 縮放到寬 720 的分析畫面與換算回螢幕座標的倍率。v2.0：全程用 Img，不再建立兩份 Bitmap。 */
+    private class Shot(val img: Img, val k: Float)
 
     private fun shoot(): Shot? {
-        val full = grabFull() ?: return null
-        val sc = Vision.W.toFloat() / full.width
-        val small = Bitmap.createScaledBitmap(full, Vision.W, (full.height * sc).toInt(), true)
-        if (small !== full) full.recycle()  // 同尺寸時 createScaledBitmap 會回傳同一個物件
-        return Shot(small, 1f / sc)
+        val full = fullImg() ?: return null
+        val small = full.scaledToWidth(Vision.W)
+        return Shot(small, full.w.toFloat() / Vision.W)
     }
 
     /** 畫面縮圖指紋，用來判斷動畫是否結束（托盤 + 盤面範圍）。 */
-    private fun signature(b: Bitmap): IntArray {
+    private fun signature(img: Img): IntArray {
         val out = ArrayList<Int>()
         var y = 140
-        while (y < b.height - 180) {
+        while (y < img.h - 180) {
             var x = 8
-            while (x < b.width) {
-                val c = b.getPixel(x, y)
+            while (x < img.w) {
+                val c = img.px[y * img.w + x]
                 out.add(((c shr 16) and 255) + ((c shr 8) and 255) + (c and 255))
                 x += 16
             }
@@ -276,36 +284,48 @@ class BotService : AccessibilityService() {
         Logger.log("=== OUT OF SPACE：按 Restart（不按 Revive）")
         pauseRecordingFrom(lastGameNs)
         finishRecording(false, "lost")
-        // 720 寬基準。實機彈窗的 Restart 黃色按鈕約落在 y=965..1075，中心是
-        // (360,1020)；舊座標 y=1090 已落在按鈕下方，因此看似偵測到彈窗卻無法重開。
-        // 綠色 Revive 中心約 y=870，這個位置有足夠安全距離。
-        if (!tap(360f * k, 1020f * k)) Logger.log("Out of space：Restart 手勢未送達，下一輪重試")
+        // 720 寬基準：Restart 的安全中心；綠色 Revive 位於上方約 y=930。
+        if (!tap(360f * k, 1090f * k)) Logger.log("Out of space：Restart 手勢未送達，下一輪重試")
         Thread.sleep(3000)
     }
 
-    // ---------- 主迴圈 ----------
-    // 每輪：截圖 → 畫面沒在動才分析 → 規劃 → 點一張 → 下一輪確認結果。
+    /** 上一次點擊的內容，下一輪用新畫面核對結果。 */
+    private class LastTap(val tile: Tile, val type: Int, val status: Status, val trayBefore: List<Int>, val trayN: Int, val step: Int)
 
-    private fun loop() {
+    /** 多重集合差：a 有、b 沒有的元素 */
+    private fun minus(a: List<Int>, b: List<Int>): List<Int> { val r = a.toMutableList(); for (x in b) r.remove(x); return r }
+
+    // ---------- 主迴圈 ----------
+    // 每輪：截圖 → 畫面沒在動才分析 → 辨識 → 規劃 → 點一張 → 下一輪核對結果。
+
+    private fun loop(gen: Int) {
         var step = 0
         var failShots = 0
         var idle = 0
-        var noMove = 0
         var unstable = 0
         var restarts = 0
         var prevSig: IntArray? = null
         val black = ArrayList<Tile>()
         var lastCount = -1
-        var lastTap: Tile? = null
-        var lastType = -1
-        var lastTray = -1
+        var last: LastTap? = null
         var trayModel: MutableList<Int>? = null   // null = 不確定，改用畫面判讀（托盤清空後開始記錄）
         var pairs = 0
+        var rechecks = 0          // 連續「重新辨識」次數（不算進重開）
+        var deadStreak = 0        // 連續「規則上沒有安全的步」次數
+        var deadSig: IntArray? = null
+        var sinceProgress = 0     // 距離上一次成功點擊的分析輪數（防呆：卡住太久才重開）
 
         var lastLevelTiles = 99
         var lastFgWarn = 0L
 
-        while (running) {
+        fun resetLevelState() {
+            black.clear(); lastCount = -1; last = null
+            trayModel = ArrayList(); pairs = 0; rechecks = 0; deadStreak = 0; deadSig = null; sinceProgress = 0
+            prevSig = null
+            Recognizer.reset()
+        }
+
+        while (running && loopGen.get() == gen) {
             Thread.sleep(350)
 
             // ---- 廣告／商店（沿用 JellyBot 的 AdCloser）：一定在遊戲邏輯之前
@@ -318,7 +338,7 @@ class BotService : AccessibilityService() {
                     val d = ads.step(ctx, img, tNow) { x, y -> tap(x.toFloat(), y.toFloat()) }
                     if (d < 0) { stop(ads.lastNote); break }
                     setBtn("■ 廣告")
-                    prevSig = null; lastTap = null
+                    prevSig = null; last = null
                     Thread.sleep(d)
                     continue
                 } else if (ads.inEpisode()) {
@@ -344,64 +364,79 @@ class BotService : AccessibilityService() {
             failShots = 0
 
             // 等動畫結束：連續兩張截圖幾乎一樣才動作（最多等 6 輪）
-            val sig = signature(s.small)
+            val sig = signature(s.img)
             val ps = prevSig
             prevSig = sig
             if (ps == null || (sigDiff(ps, sig) > 4f && unstable < 6)) {
                 unstable++
-                s.small.recycle()
                 continue
             }
             unstable = 0
 
             val t0 = System.currentTimeMillis()
-            val a = Vision.analyze(s.small)
+            val a = Vision.analyze(s.img)
             val tAnalyze = System.currentTimeMillis() - t0
             val trayN = a.tray.size
 
             // 失敗彈窗的四張縮小示意牌曾被當成盤面，造成 bot 點到彈窗內部並把
             // 示意牌加進黑名單。正常盤面不會有這個 unit，因此先於任何盤面邏輯處理。
-            if (a.tiles.size in 3..5 && a.unit < 90f) {
-                Logger.log("偵測到 Out of space 示意牌：牌=${a.tiles.size} unit=${a.unit} → Restart")
-                s.small.recycle()
+            if (a.looksLikeOutOfSpace) {
+                Logger.log("偵測到 Out of space 示意牌：牌=${a.tiles.size} unit=${a.unit} → Restart" +
+                    (last?.let { "（上一步：${it.status} ${TileBank.name(it.type)}）" } ?: ""))
                 restartOutOfSpace(s.k)
-                black.clear(); lastCount = -1; lastTap = null; lastType = -1; lastTray = -1
-                trayModel = ArrayList(); pairs = 0; noMove = 0; prevSig = null
+                resetLevelState()
                 continue
             }
 
+            val t1 = System.currentTimeMillis()
+            val rf = Recognizer.recognize(a)
+            val tRec = System.currentTimeMillis() - t1
+
             if (a.tiles.size != lastCount) black.clear()
             lastCount = a.tiles.size
-            val lt = lastTap
+
+            // ---- 核對上一次點擊的結果
+            val lt = last
             if (lt != null) {
-                val gone = a.tiles.none { it.near(lt) }
-                if (!gone && trayN == lastTray) {
-                    black.add(lt)
-                    Logger.log("  結果：上一張沒反應，標記鎖住 (${lt.l},${lt.t})")
+                val stillThere = a.tiles.indices.any { a.tiles[it].near(lt.tile) && (rf.type[it] == lt.type || lt.type < 0) }
+                if (stillThere && trayN == lt.trayN) {
+                    black.add(lt.tile)
+                    Logger.log("  結果：上一張沒反應，標記鎖住 ${lt.tile}")
                 } else {
-                    // 更新托盤記錄。只有牌種是已確認的圖庫類別時，才預測托盤會
-                    // 增加或消掉；未知取樣牌不拿來污染托盤模型。
+                    val matched = lt.status == Status.MATCH
+                    val expectN = if (matched) lt.trayN - 1 else lt.trayN + 1
                     val m = trayModel
-                    val before = m?.toList()
-                    var predictedPair = false
-                    if (m != null && lastType >= 0) {
-                        val idx = m.indexOf(lastType)
-                        if (idx >= 0) { m.removeAt(idx); pairs++; predictedPair = true } else m.add(lastType)
-                    }
-                    if (m != null && m.size != trayN) {
-                        if (predictedPair) pairs--
-                        Logger.log("  結果：托盤預測 ${before} → ${m}，畫面卻是 $trayN 張；類別不可信，改用畫面判讀")
-                        // 已確認牌卻讓托盤數量和預測不同，代表視覺類別很可能把
-                        // 不同圖案合併了。清空本局圖庫，比帶著錯誤 #0 繼續塞牌安全。
-                        if (lastType >= 0) {
-                            Planner.resetLibrary()
-                            Logger.log("  圖庫驗證失敗：已清空，重新以兩幀確認學習")
+                    when {
+                        trayN == expectN -> {
+                            if (m != null && lt.type >= 0) {
+                                if (matched) { m.remove(lt.type); pairs++ } else m.add(lt.type)
+                            } else if (lt.type < 0) trayModel = null   // 探測放入的未知牌：改用畫面判讀
+                            sinceProgress = 0
+                            Logger.log("  結果：成功，托盤=${trayModel?.joinToString(",", "[", "]") { TileBank.name(it) } ?: "?"}，已消 $pairs 對")
                         }
-                        trayModel = null
-                    } else Logger.log("  結果：成功，托盤=${trayModel ?: "?"}，已消 $pairs 對")
+                        matched && trayN == lt.trayN + 1 -> {
+                            // 以為同種、遊戲卻沒有消除：辨識錯誤（舊版 4 筒=5 筒、同色花合併就是這種情形）
+                            Logger.log("  辨識錯誤：預期 ${TileBank.name(lt.type)} 與托盤配對，托盤卻多了一張 → 改用畫面判讀托盤")
+                            trayModel = null
+                        }
+                        !matched && trayN == lt.trayN - 1 -> {
+                            // 遊戲把它和托盤中某一張消掉了：視覺上當成不同種，遊戲規則上是同一種
+                            val now = rf.tray.map { if (it.sure) TileBank.canonical(it.cls) else -1 }
+                            val gone = minus(lt.trayBefore, now).filter { it >= 0 }
+                            if (lt.type >= 0 && gone.size == 1 && TileBank.confirmSame(lt.type, gone[0]))
+                                Logger.log("  遊戲確認同種：${TileBank.name(lt.type)} ≡ ${TileBank.name(gone[0])}（之後視為同一種）")
+                            else Logger.log("  結果：意外配對（${TileBank.name(lt.type)} 和托盤 ${gone.joinToString(",") { TileBank.name(it) }}）→ 改用畫面判讀托盤")
+                            pairs++; sinceProgress = 0
+                            trayModel = null
+                        }
+                        else -> {
+                            Logger.log("  結果：托盤 ${lt.trayN}→$trayN 張（預期 $expectN）→ 改用畫面判讀托盤")
+                            trayModel = null
+                        }
+                    }
                 }
             }
-            lastTap = null
+            last = null
             if (trayN == 0 && trayModel == null) trayModel = ArrayList()   // 托盤空了就能重新記錄
 
             // 不在關卡畫面（過關、輸了、廣告、選單）：不亂點，每 2 秒存一張圖
@@ -413,17 +448,20 @@ class BotService : AccessibilityService() {
                 }
                 if (idle % 4 == 0) {
                     step++
-                    Logger.saveFrame(step, s.small)
+                    Logger.saveFrame(step, s.img)
                     Logger.log("#$step 非關卡畫面，等待中")
-                } else s.small.recycle()
+                }
                 idle++
                 setBtn("■ 等待")
                 continue
             }
             if (idle > 0) {
-                idle = 0; black.clear(); setBtn("■")
+                idle = 0; setBtn("■")
+                val wasWin = lastLevelTiles <= 4
+                if (wasWin) restarts = 0              // 重開上限是「每一關」20 次，不是整段執行累計
+                resetLevelState()
                 trayModel = if (trayN == 0) ArrayList() else null
-                Logger.log("回到關卡畫面（托盤 $trayN 張）")
+                Logger.log("回到關卡畫面（托盤 $trayN 張）" + if (wasWin) "，新關卡" else "")
             }
 
             // 關卡畫面：這是遊戲本體（記下遊戲的 activity），開始／繼續錄影
@@ -433,30 +471,48 @@ class BotService : AccessibilityService() {
             setRecording(true)
 
             step++
-            val t1 = System.currentTimeMillis()
-            val plan = Planner.plan(a, black, trayModel)
-            val tPlan = System.currentTimeMillis() - t1
-            Logger.saveFrame(step, s.small)
-            Logger.log("#$step 牌=${a.tiles.size} 托盤=$trayN unit=${a.unit} 分析=${tAnalyze}ms 規劃=${tPlan}ms 截圖=frames/%05d.jpg".format(step))
+            val t2 = System.currentTimeMillis()
+            val plan = try {
+                Planner.plan(rf, black, trayModel, rechecks)
+            } catch (e: Throwable) {
+                // 規劃器本身出錯：記錄下來重試，絕不當成死局
+                Logger.log("規劃例外：" + e.stackTraceToString().take(1500))
+                Plan(Status.RECHECK, null, -1, "規劃例外，重新截圖", "")
+            }
+            val tPlan = System.currentTimeMillis() - t2
+            Logger.saveFrame(step, s.img)
+            Logger.log("#$step 牌=${a.tiles.size} 托盤=$trayN unit=${a.unit} 分析=${tAnalyze}ms 辨識=${tRec}ms 規劃=${tPlan}ms 截圖=frames/%05d.jpg".format(step))
             Logger.log(plan.detail)
-            Logger.log("  → ${plan.why}" + (plan.tile?.let { " 點(${it.l},${it.t}) 螢幕座標(${(it.cx * s.k).toInt()},${(it.cy * s.k).toInt()})" } ?: ""))
+            Logger.log("  → [${plan.status}] ${plan.why}" + (plan.tile?.let { " 點(${it.l},${it.t}) 螢幕座標(${(it.cx * s.k).toInt()},${(it.cy * s.k).toInt()})" } ?: ""))
 
             val pick = plan.tile
             if (pick == null) {
-                if (++noMove >= 3) {
+                sinceProgress++
+                when (plan.status) {
+                    Status.RECHECK -> {
+                        rechecks++; deadStreak = 0
+                        prevSig = null           // 下一輪一定重新截兩張圖
+                    }
+                    Status.NO_SAFE_MOVE, Status.NO_TILES -> {
+                        // 必須在「畫面沒有變化」的兩次獨立分析都得到同樣結論，才相信這是規則上的死局
+                        val ds = deadSig
+                        deadStreak = if (ds != null && sigDiff(ds, sig) < 3f) deadStreak + 1 else 1
+                        deadSig = sig
+                        prevSig = null
+                    }
+                    else -> {}
+                }
+                val stuckTooLong = sinceProgress >= 25
+                if (deadStreak >= 2 || stuckTooLong) {
                     if (restarts >= 20) { stop("已重開 20 次仍卡住"); break }
                     restarts++
-                    Logger.log("  卡住：托盤=${trayModel ?: "?"}，本局已消 $pairs 對，第 $restarts 次重開")
+                    Logger.log("  ${if (deadStreak >= 2) "確認沒有安全的步" else "連續 $sinceProgress 輪沒有進展"}：托盤=${plan.tray.joinToString(",", "[", "]") { TileBank.name(it) }}，本局已消 $pairs 對，第 $restarts 次重開")
                     restart(s.k)
-                    // 每次重開都是新局；前一局沒反應的座標絕不能沿用。
-                    black.clear(); lastCount = -1; lastTap = null; lastType = -1; lastTray = -1
-                    trayModel = ArrayList(); pairs = 0
-                    noMove = 0
-                    prevSig = null
+                    resetLevelState()
                 }
                 continue
             }
-            noMove = 0
+            deadStreak = 0
             if (!tap(pick.cx * s.k, pick.cy * s.k)) {
                 // 觸控／系統手勢可能取消 dispatchGesture。下一輪不把它算成一次選牌，
                 // 也不會污染托盤模型或把正常牌列進黑名單。
@@ -464,9 +520,8 @@ class BotService : AccessibilityService() {
                 prevSig = null
                 continue
             }
-            lastTap = pick
-            lastType = plan.type
-            lastTray = trayN
+            rechecks = 0
+            last = LastTap(pick, plan.type, plan.status, plan.tray, trayN, step)
             prevSig = null
             Thread.sleep(500)
         }

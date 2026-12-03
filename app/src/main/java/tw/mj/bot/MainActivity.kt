@@ -94,7 +94,8 @@ class MainActivity : Activity() {
     override fun onResume() { super.onResume(); refresh() }
 
     private fun refresh() {
-        state.text = "螢幕擷取：" + (if (CaptureService.instance != null) "已開啟（可錄影）" else "未開啟（不錄影，用無障礙截圖）") + "\n"
+        state.text = "MahjongBot v${BuildInfo.VERSION}\n" +
+            "螢幕擷取：" + (if (CaptureService.instance != null) "已開啟（可錄影）" else "未開啟（不錄影，用無障礙截圖）") + "\n"
     }
 
     @Deprecated("Deprecated in Java")
