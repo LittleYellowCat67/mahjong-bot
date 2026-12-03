@@ -152,17 +152,19 @@ class BotService : AccessibilityService() {
         return out
     }
 
-    private fun tap(x: Float, y: Float) {
+    /** 回傳手勢是否由系統完成；取消的手勢絕不能當成已點到牌。 */
+    private fun tap(x: Float, y: Float): Boolean {
         val p = Path().apply { moveTo(x, y) }
         val g = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(p, 0, 60))
             .build()
         val latch = CountDownLatch(1)
+        var completed = false
         dispatchGesture(g, object : GestureResultCallback() {
-            override fun onCompleted(d: GestureDescription?) { latch.countDown() }
-            override fun onCancelled(d: GestureDescription?) { latch.countDown() }
+            override fun onCompleted(d: GestureDescription?) { completed = true; latch.countDown() }
+            override fun onCancelled(d: GestureDescription?) { Logger.log("手勢被取消 ($x,$y)"); latch.countDown() }
         }, null)
-        latch.await(2, TimeUnit.SECONDS)
+        return latch.await(2, TimeUnit.SECONDS) && completed
     }
 
     // ---------- 錄影（沿用 JellyBot 規則：只錄關卡畫面；廣告、彈窗、過場剪掉；輸掉的那局刪除，過關和手動停止保留） ----------
@@ -179,6 +181,16 @@ class BotService : AccessibilityService() {
         if (!prefs().getBoolean("record", true)) { if (cap.recorder != null) finishRecording(true, null); return }
         if (on && running && cap.recorder == null) cap.startRecorder()
         cap.recorder?.setActive(on && running)
+    }
+
+    /**
+     * JellyBot 的錄影器可以回溯移除剛開始淡入的廣告／結算畫面；只呼叫
+     * setActive(false) 會留下辨識前那一小段。本 bot 沒有 Jelly 的 Screen enum，
+     * 因此在已知不是關卡的三個入口統一使用這個方法。
+     */
+    private fun pauseRecordingFrom(ns: Long) {
+        CaptureService.instance?.recorder?.pauseFrom(ns)
+        setRecording(false)
     }
 
     private fun finishRecording(save: Boolean, tag: String?) {
@@ -285,9 +297,9 @@ class BotService : AccessibilityService() {
             if (prefs().getBoolean("adClose", true)) {
                 val ctx = ads.context(tNow)
                 if (ctx != AdCloser.Ctx.NONE) {
-                    setRecording(false)
+                    pauseRecordingFrom(System.nanoTime() - 300_000_000L)
                     val img = fullImg()
-                    val d = ads.step(ctx, img, tNow) { x, y -> tap(x.toFloat(), y.toFloat()); true }
+                    val d = ads.step(ctx, img, tNow) { x, y -> tap(x.toFloat(), y.toFloat()) }
                     if (d < 0) { stop(ads.lastNote); break }
                     setBtn("■ 廣告")
                     prevSig = null; lastTap = null
@@ -301,7 +313,7 @@ class BotService : AccessibilityService() {
             // 前景不是遊戲（例如你切到別的 App）：什麼都不點
             if (ads.gamePkg.isNotEmpty() && ads.fgPkg.isNotEmpty() && ads.fgPkg != ads.gamePkg) {
                 if (tNow - lastFgWarn > 10_000) { lastFgWarn = tNow; Logger.log("前景是 ${ads.fgPkg}，不是遊戲 → 等待") }
-                setRecording(false)
+                pauseRecordingFrom(System.nanoTime() - 300_000_000L)
                 setBtn("■ 等待")
                 prevSig = null
                 Thread.sleep(700)
@@ -357,7 +369,7 @@ class BotService : AccessibilityService() {
 
             // 不在關卡畫面（過關、輸了、廣告、選單）：不亂點，每 2 秒存一張圖
             if (a.tiles.isEmpty() && trayN == 0) {
-                setRecording(false)
+                pauseRecordingFrom(lastGameNs)
                 if (idle == 0 && lastLevelTiles <= 4) {
                     Logger.log("=== 過關？（離開關卡前只剩 $lastLevelTiles 張牌）")
                     finishRecording(true, "win")
@@ -406,7 +418,13 @@ class BotService : AccessibilityService() {
                 continue
             }
             noMove = 0
-            tap(pick.cx * s.k, pick.cy * s.k)
+            if (!tap(pick.cx * s.k, pick.cy * s.k)) {
+                // 觸控／系統手勢可能取消 dispatchGesture。下一輪不把它算成一次選牌，
+                // 也不會污染托盤模型或把正常牌列進黑名單。
+                Logger.log("  點擊未送達，保留盤面等待重試")
+                prevSig = null
+                continue
+            }
             lastTap = pick
             lastType = plan.type
             lastTray = trayN

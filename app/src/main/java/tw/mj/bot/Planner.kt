@@ -19,8 +19,8 @@ class Plan(val tile: Tile?, val type: Int, val why: String, val detail: String)
 
 object Planner {
     private const val SLOTS = 4
-    private const val DEPTH = 6
-    private const val NODE_CAP = 250_000
+    private const val DEPTH = 8
+    private const val NODE_CAP = 350_000
     private const val GUESS_MAX = 27f     // 部分比對：實測同種 21~25，不同種 34 以上
     private const val GUESS_MARGIN = 6f
 
@@ -138,7 +138,8 @@ object Planner {
             if (abs(-dx - pitch) < 0.3f * a.unit) rightN[i].add(j)
         }
         val locked = BooleanArray(n) { i -> black.any { it.near(tiles[i]) } }
-        val reveal = IntArray(n) { i -> tiles.count { o -> o !== tiles[i] && o.covered && overlap(tiles[i], o) } }
+        // 只把確實列為某張牌 coverer 的移除算成「解鎖」，不能以矩形碰到就加分。
+        val reveal = IntArray(n) { i -> tiles.indices.count { j -> i in tiles[j].coverers } }
 
         fun bit(i: Int) = 1L shl i
         fun isFree(i: Int, rem: Long): Boolean {
@@ -152,6 +153,13 @@ object Planner {
             val lOpen = leftN[i].isNotEmpty() && leftN[i].all { rem and bit(it) != 0L }
             val rOpen = rightN[i].isNotEmpty() && rightN[i].all { rem and bit(it) != 0L }
             return lOpen || rOpen
+        }
+
+        /** 只判斷遊戲規則是否允許點；供圖庫尚未學到新牌時安全地蒐集樣本。 */
+        fun physicallyFree(i: Int): Boolean {
+            val t = tiles[i]
+            if (locked[i] || t.covered) return false
+            return !t.sideLocked
         }
 
         fun eval(tr: List<Int>, pairs: Int, rev: Int): Float {
@@ -225,7 +233,19 @@ object Planner {
             "(${tiles[it.first].l},${tiles[it.first].t})#${type[it.first]}${if (it.third) "配" else "放"}=%.1f".format(it.second)
         }).append(" 搜尋節點=$nodes 圖庫=${lib.size}")
 
-        if (bestI < 0) return Plan(null, -1, "沒有不會塞滿托盤的步", d.toString())
+        if (bestI < 0) {
+            // 新關卡第一、二張牌仍在等圖庫的兩幀確認時，舊版會把它們全排除，
+            // 即使托盤是空的也宣告無解。托盤空時任取一張可點的新牌不可能塞滿，
+            // 可安全地讓下一幀取得第二個樣本並建立種類；托盤有牌時不冒險猜。
+            if (tray.isEmpty()) {
+                val probe = (0 until n).firstOrNull { type[it] < 0 && physicallyFree(it) }
+                if (probe != null) {
+                    d.append("\n  圖庫學習：托盤為空，安全取樣可點未知牌")
+                    return Plan(tiles[probe], -1, "圖庫學習：安全取樣未知牌", d.toString())
+                }
+            }
+            return Plan(null, -1, "沒有不會塞滿托盤的步", d.toString())
+        }
         val why = (if (bestMatch) "配托盤" else "放入托盤") + " #${type[bestI]} 評分=%.1f".format(bestV)
         return Plan(tiles[bestI], type[bestI], why, d.toString())
     }

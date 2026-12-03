@@ -142,8 +142,12 @@ object Vision {
             var cov = false
             for (o in runs) {
                 if (o.y < iy0 || o.y > iy1) continue
-                if (min(o.x1, ix1) - max(o.x0, ix0) < 0.25f * unit) continue
-                if (o.x0 <= left + 10) { cov = true; break }          // 從左邊伸進來的牌（左上角在外面）
+                val overlapW = min(o.x1, ix1) - max(o.x0, ix0)
+                if (overlapW < 0.25f * unit) continue
+                // 從左邊伸進來時看不到它的左緣，舊版只要有一小段上緣便直接判定
+                // 為「被壓住」。盤面中央左側有同列牌邊與陰影時會因此誤判。只有
+                // 足夠長、確實從牌外伸入的上緣才採信；其他情況仍走下面的角點驗證。
+                if (o.x0 < left - 0.12f * unit && overlapW >= 0.55f * unit) { cov = true; break }
                 val qa = o.y + 5; val qb = min(h - 1, o.y + (0.4f * unit).toInt())
                 var bestC = 0f
                 for (x in max(0, o.x0 - 16) until o.x0 - 1) {
@@ -192,7 +196,10 @@ object Vision {
             val vis = BooleanArray(GW * GH) { true }
             for ((j, o) in tiles.withIndex()) {
                 if (i == j) continue
-                if (o.t > t.t + 5 && o.t < t.b && o.l < t.r && o.r > t.l) {
+                // coverers 不是「所有矩形有交集的牌」：只有 Vision 已確認 t 被壓住時，
+                // 下方進入 t 的牌才可能是它的解鎖條件。避免把只是相鄰／有投影的牌
+                // 誤當成必須先移走的覆蓋物。
+                if (t.covered && o.t > t.t + 5 && o.t < t.b && o.l < t.r && o.r > t.l) {
                     t.coverers.add(j)
                     val fw = (t.r - t.l).toFloat(); val fh = (t.b - t.t).toFloat()
                     val x0 = ((max(o.l, t.l) - t.l) * GW / fw).toInt() - 1
