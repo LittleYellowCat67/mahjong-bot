@@ -20,7 +20,10 @@ jobs:
           distribution: temurin
           java-version: 17
 
+      # 沒有 gradlew 時改用這個版本的 Gradle
       - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.10.2
 
       - name: Restore debug keystore
         env:
@@ -32,8 +35,12 @@ jobs:
 
       - name: Build
         run: |
-          chmod +x gradlew
-          ./gradlew assembleDebug --stacktrace
+          if [ -f gradlew ] && [ -f gradle/wrapper/gradle-wrapper.jar ]; then
+            chmod +x gradlew
+            ./gradlew assembleDebug --stacktrace
+          else
+            gradle assembleDebug --stacktrace
+          fi
 
       - name: Publish release
         env:
