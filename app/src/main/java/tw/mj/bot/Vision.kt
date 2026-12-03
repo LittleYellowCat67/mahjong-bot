@@ -74,7 +74,7 @@ object Vision {
             val c = px[i]
             val r = (c shr 16) and 255; val g = (c shr 8) and 255; val b = c and 255
             val mx = max(r, max(g, b)); val mn = min(r, min(g, b))
-            dark[i] = mx < 115 && g <= r + 8 && r < 100
+            dark[i] = mx < 115 && g <= r + 15 && r < 100   // 排除深綠色的條子
             bright[i] = mn > 222
         }
 
@@ -110,7 +110,8 @@ object Vision {
 
         val cands = ArrayList<Run>()
         for (rn in runs) {
-            if (abs((rn.x1 - rn.x0) - unit) > 0.15f * unit) continue
+            val len = rn.x1 - rn.x0
+            if (len < 0.8f * unit || len > 1.15f * unit) continue
             if (cands.any { abs(it.y - rn.y) < 6 && abs(it.x0 - rn.x0) < 10 }) continue
             cands.add(rn)
         }
@@ -122,31 +123,44 @@ object Vision {
             val yb = min(h - 1, c.y + (0.5f * unit).toInt())   // 只看上半段：被壓住的牌左緣下半會被蓋掉
             var best = 0f; var bx = -1
             for (x in max(0, c.x0 - (0.15f * unit).toInt()) until c.x0 - 2) {
-                if (x + 1 >= w) break
+                if (x + 2 >= w) break
                 var n = 0
-                for (y in ya until yb) if (lm[y * w + x] || lm[y * w + x + 1]) n++
+                for (y in ya until yb) { val i = y * w + x; if (lm[i] || lm[i + 1] || lm[i + 2]) n++ }
                 val f = n.toFloat() / max(1, yb - ya)
                 if (f > best) { best = f; bx = x }
             }
-            if (best < 0.6f || bx < 0) continue
+            if (best < 0.5f || bx < 0) continue
 
             val left = bx; val top = c.y
             val right = left + wf; val bot = top + hf
             if (right >= w || bot >= h) continue
 
-            // 是否被更上層的牌壓住：牌面內部出現別張牌的上緣或左緣
+            // 是否被更上層的牌壓住：牌面內出現別張牌的「左上角」（上緣線＋從它左端往下的左緣線）。
+            // 只看線不看角的話，「一」字、圓圈、筆畫的邊緣都會被誤認成別張牌（v: 一萬被當成被壓住）
             val ix0 = left + 8; val ix1 = right - 4
             val iy0 = top + 8; val iy1 = bot - 8
             var cov = false
             for (o in runs) {
                 if (o.y < iy0 || o.y > iy1) continue
-                if (min(o.x1, ix1) - max(o.x0, ix0) >= 0.25f * unit) { cov = true; break }
+                if (min(o.x1, ix1) - max(o.x0, ix0) < 0.25f * unit) continue
+                if (o.x0 <= left + 10) { cov = true; break }          // 從左邊伸進來的牌（左上角在外面）
+                val qa = o.y + 5; val qb = min(h - 1, o.y + (0.4f * unit).toInt())
+                var bestC = 0f
+                for (x in max(0, o.x0 - 16) until o.x0 - 1) {
+                    if (x + 2 >= w) break
+                    var n = 0
+                    for (q in qa until qb) { val i = q * w + x; if (lm[i] || lm[i + 1] || lm[i + 2]) n++ }
+                    bestC = max(bestC, n.toFloat() / max(1, qb - qa))
+                }
+                if (bestC >= 0.5f) { cov = true; break }
             }
             if (!cov) {
+                // 從上方伸進來的牌：左緣線在牌面內，而且從牌面頂端就開始
+                val head = (0.15f * unit).toInt()
                 loop@ for (x in ix0 until ix1) {
-                    var n = 0
-                    for (y in iy0 until iy1) if (lm[y * w + x]) n++
-                    if (n >= 0.5f * unit) { cov = true; break@loop }
+                    var n = 0; var nh = 0
+                    for (y in iy0 until iy1) if (lm[y * w + x]) { n++; if (y - iy0 < head) nh++ }
+                    if (nh > 0.5f * head && n >= 0.5f * unit) { cov = true; break@loop }
                 }
             }
 

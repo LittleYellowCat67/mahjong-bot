@@ -55,12 +55,19 @@ object Planner {
 
     private fun overlap(a: Tile, b: Tile) = a.l < b.r && b.l < a.r && a.t < b.b && b.t < a.b
 
-    /** 完整的牌 → 圖庫種類（沒見過就新增）。 */
+    /** 待確認的新種類：同一位置連續兩次分析都看到一樣的圖案才加入圖庫（排除消除特效、教學文字蓋住的畫面） */
+    private var pending = ArrayList<Tile>()
+    private var pendingNext = ArrayList<Tile>()
+
+    /** 完整的牌 → 圖庫種類；沒見過的要連續兩次看到才新增，這一輪回傳 -1（不參與規劃）。 */
     private fun libType(t: Tile): Int {
         val f = t.feat ?: return -1
         var best = -1; var bd = Float.MAX_VALUE
         for (e in lib) { val d = Vision.dist(e.sym, f); if (d < bd) { bd = d; best = e.type } }
         if (bd < Vision.MATCH) return best
+        pendingNext.add(t)
+        val seen = pending.any { it.near(t) && Vision.dist(it.feat, f) < Vision.MATCH / 2 }
+        if (!seen) return -1
         val id = lib.size
         lib.add(LibEntry(id, f, t.face))
         return id
@@ -96,7 +103,9 @@ object Planner {
         // 1. 種類：完整的牌查圖庫；被壓住的牌用部分比對猜
         val type = IntArray(n) { -1 }
         val guessed = BooleanArray(n)
+        pendingNext = ArrayList()
         for (i in 0 until n) if (!tiles[i].covered) type[i] = libType(tiles[i])
+        pending = pendingNext
         val guessLog = StringBuilder()
         for (i in 0 until n) if (tiles[i].covered) {
             val (g, d) = guess(tiles[i])
