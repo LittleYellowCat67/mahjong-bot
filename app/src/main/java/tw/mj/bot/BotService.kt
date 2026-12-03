@@ -140,17 +140,20 @@ class BotService : AccessibilityService() {
     }
 
     // ---------- 主迴圈 ----------
+    // 每一輪只點一張牌：點完等動畫，下一輪再看結果（成對的第二張由「配托盤」接手）。
 
     private fun loop() {
         var step = 0
         var stuck = 0
-        var empty = 0
+        var failShots = 0
+        var idle = 0
         val black = ArrayList<Tile>()
         var lastCount = -1
-        var failShots = 0
+        var lastTap: Tile? = null
+        var lastTray = -1
 
         while (running) {
-            Thread.sleep(450)
+            Thread.sleep(350)
             val s = shoot()
             if (s == null) {
                 if (++failShots >= 5) { stop("連續截圖失敗"); break }
@@ -158,87 +161,88 @@ class BotService : AccessibilityService() {
             }
             failShots = 0
             val a = s.a
-            step++
-            if (a.tiles.size != lastCount) { black.clear(); lastCount = a.tiles.size }
-
-            val free = a.tiles.filter { t -> t.free && black.none { it.near(t) } }
             val trayN = a.tray.size
-            var t1: Tile? = null
-            var t2: Tile? = null
+
+            // 盤面牌數變了 → 之前標記的鎖住可能已解開
+            if (a.tiles.size != lastCount) black.clear()
+            lastCount = a.tiles.size
+
+            // 上一輪點的牌沒被拿走、托盤也沒變 → 其實是鎖住的
+            val lt = lastTap
+            if (lt != null && trayN == lastTray && a.tiles.any { it.near(lt) }) {
+                black.add(lt)
+                Logger.log("  上一張沒反應，標記鎖住 (${lt.cx},${lt.cy})")
+            }
+            lastTap = null
+
+            // 不在關卡畫面（過關、廣告、選單）：不亂點，每 2 秒存一張圖方便之後分析
+            if (a.tiles.isEmpty() && trayN == 0) {
+                if (idle % 6 == 0) {
+                    step++
+                    Logger.saveFrame(step, annotate(s.small, a, black, null))
+                    Logger.log("#$step 非關卡畫面，等待中")
+                }
+                idle++
+                s.small.recycle()
+                setBtn("■ 等待")
+                continue
+            }
+            if (idle > 0) { idle = 0; black.clear(); setBtn("■") }
+
+            step++
+            val free = a.tiles.filter { t -> t.free && black.none { it.near(t) } }
+            var pick: Tile? = null
             var why = ""
 
-            // 1. 托盤裡有單張 → 找盤面上一樣的
+            // 1. 托盤裡的單張 → 點盤面上一樣的
             for (slot in a.tray) {
                 val m = free.minByOrNull { Vision.dist(it.feat, slot.feat) } ?: continue
                 val d = Vision.dist(m.feat, slot.feat)
-                if (d < Vision.MATCH) { t1 = m; why = "配托盤第${slot.index + 1}格 d=%.1f".format(d); break }
+                if (d < Vision.MATCH_TRAY) { pick = m; why = "配托盤第${slot.index + 1}格 d=%.1f".format(d); break }
             }
-            // 2. 盤面上兩張都能點的一對
-            if (t1 == null && trayN <= 2) {
+            // 2. 盤面上兩張都能點 → 先點其中一張（托盤至少要留 2 格）
+            if (pick == null && trayN <= 2) {
                 var best = Float.MAX_VALUE
                 for (i in free.indices) for (j in i + 1 until free.size) {
                     val d = Vision.dist(free[i].feat, free[j].feat)
-                    if (d < Vision.MATCH && d < best) { best = d; t1 = free[i]; t2 = free[j] }
+                    if (d < Vision.MATCH && d < best) { best = d; pick = free[i] }
                 }
-                if (t1 != null) why = "成對 d=%.1f".format(best)
+                if (pick != null) why = "成對 d=%.1f".format(best)
             }
-            // 3. 沒有成對可消 → 先放一張到托盤（托盤最多留 2 張單牌，保留 2 格給成對）
-            if (t1 == null && trayN <= 1 && free.isNotEmpty()) {
+            // 3. 沒有成對 → 放單張
+            if (pick == null && free.isNotEmpty() && trayN <= 2) {
                 val withTwin = free.firstOrNull { f ->
                     a.tiles.any { o -> o !== f && Vision.dist(o.feat, f.feat) < Vision.MATCH }
                 }
                 if (withTwin != null) {
-                    t1 = withTwin; why = "單張（另一半看得到）"
-                } else {
-                    // 優先拿壓住最多張牌的那張，拿掉後能露出更多牌
+                    pick = withTwin; why = "單張（另一半看得到）"
+                } else if (trayN <= 1) {
                     fun score(f: Tile) = a.tiles.count { o -> o !== f && o.covered && overlaps(f, o) }
-                    val pick = free.maxByOrNull { score(it) }!!
-                    t1 = pick; why = "單張（壓住 ${score(pick)} 張）"
+                    val p = free.maxByOrNull { score(it) }!!
+                    pick = p; why = "單張（壓住 ${score(p)} 張）"
                 }
             }
 
-            Logger.saveFrame(step, annotate(s.small, a, black, t1, t2))
+            Logger.saveFrame(step, annotate(s.small, a, black, pick))
             s.small.recycle()
-            Logger.log("#$step 牌=${a.tiles.size} 可點=${free.size} 托盤=$trayN unit=${a.unit} → ${if (t1 == null) "無動作" else why}")
+            Logger.log("#$step 牌=${a.tiles.size} 可點=${free.size} 托盤=$trayN unit=${a.unit} → ${if (pick == null) "無動作" else why}")
 
-            if (t1 == null) {
-                if (a.tiles.isEmpty() && trayN == 0) {
-                    if (++empty >= 4) { stop("畫面上沒有牌（可能過關或彈窗）"); break }
-                } else {
-                    empty = 0
-                    if (++stuck >= 4) { stop("找不到可走的步（托盤=$trayN）"); break }
-                }
+            if (pick == null) {
+                if (++stuck >= 5) { stop("找不到安全的步（托盤=$trayN）"); break }
                 continue
             }
-            stuck = 0; empty = 0
-            val first: Tile = t1
-            val second: Tile? = t2
-
-            tap(first.cx * s.k, first.cy * s.k)
-            Thread.sleep(700)
-
-            // 確認第一張有沒有被拿走；沒反應代表其實被鎖住
-            val v = shoot()
-            if (v != null) {
-                val moved = v.a.tray.size != trayN || v.a.tiles.none { it.near(first) }
-                v.small.recycle()
-                if (!moved) {
-                    black.add(first)
-                    Logger.log("  第一張沒反應，標記為鎖住 (${first.cx},${first.cy})")
-                    continue
-                }
-            }
-            if (second != null && running) {
-                tap(second.cx * s.k, second.cy * s.k)
-                Thread.sleep(900)
-            }
+            stuck = 0
+            tap(pick.cx * s.k, pick.cy * s.k)
+            lastTap = pick
+            lastTray = trayN
+            Thread.sleep(900)
         }
     }
 
     private fun overlaps(a: Tile, b: Tile) =
         a.l < b.r && b.l < a.r && a.t < b.b && b.t < a.b
 
-    private fun annotate(src: Bitmap, a: Analysis, black: List<Tile>, t1: Tile?, t2: Tile?): Bitmap {
+    private fun annotate(src: Bitmap, a: Analysis, black: List<Tile>, t1: Tile?): Bitmap {
         val b = src.copy(Bitmap.Config.ARGB_8888, true)
         val c = Canvas(b)
         val p = Paint().apply { style = Paint.Style.STROKE; strokeWidth = 4f }
@@ -258,8 +262,6 @@ class BotService : AccessibilityService() {
         }
         val f = Paint().apply { color = Color.YELLOW; style = Paint.Style.FILL }
         t1?.let { c.drawCircle(it.cx.toFloat(), it.cy.toFloat(), 16f, f) }
-        f.color = Color.CYAN
-        t2?.let { c.drawCircle(it.cx.toFloat(), it.cy.toFloat(), 16f, f) }
         return b
     }
 }

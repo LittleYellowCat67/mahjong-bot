@@ -24,7 +24,8 @@ class Analysis(val w: Int, val h: Int, val unit: Float, val tiles: List<Tile>, v
 
 object Vision {
     const val W = 720
-    const val MATCH = 20f
+    const val MATCH = 15f       // 盤面牌對盤面牌
+    const val MATCH_TRAY = 24f  // 托盤（尺寸不同，誤差較大）
 
     fun dist(a: IntArray, b: IntArray): Float {
         var s = 0L
@@ -46,40 +47,35 @@ object Vision {
 
     private class Run(val y: Int, val x0: Int, val x1: Int)
 
+    /**
+     * 偵測方式：每張牌面的「上緣」與「左緣」都有一條深色細框線，框線內側是很亮的牌面。
+     * 下面一排的牌會蓋住上一排的側邊，所以不能用下緣判斷。
+     */
     fun analyze(bmp: Bitmap): Analysis {
         val w = bmp.width; val h = bmp.height
         val px = IntArray(w * h)
         bmp.getPixels(px, 0, w, 0, 0, w, h)
 
-        val cream = BooleanArray(w * h)
-        val gray = BooleanArray(w * h)
-        val red = BooleanArray(w * h)
+        val dark = BooleanArray(w * h)
+        val bright = BooleanArray(w * h)
         for (i in px.indices) {
             val c = px[i]
             val r = (c shr 16) and 255; val g = (c shr 8) and 255; val b = c and 255
             val mx = max(r, max(g, b)); val mn = min(r, min(g, b))
-            cream[i] = mn > 185 && mx - mn < 35
-            gray[i] = mn > 120 && mx < 200 && mx - mn < 35
-            red[i] = r > 85 && r - g > 45 && g < 90
+            dark[i] = mx < 115 && g <= r + 8 && r < 100
+            bright[i] = mn > 222
         }
 
-        // 盤面範圍（避開上方托盤與下方按鈕）
         val y0 = 270
-        val y1 = min(h - 180, h - 16)
-
-        // B：牌的下緣（米白面 → 灰色側邊 → 紅色底邊）；R：牌的右緣
-        val bm = BooleanArray(w * h)
-        val rm = BooleanArray(w * h)
+        val y1 = min(h - 180, h - 8)
+        val tm = BooleanArray(w * h)   // 上緣
+        val lm = BooleanArray(w * h)   // 左緣
         for (y in y0 until y1) {
-            for (x in 1 until w - 13) {
+            for (x in 0 until w - 6) {
                 val i = y * w + x
-                if (!gray[i]) continue
-                if (cream[i - w] && gray[i + 3 * w]) {
-                    for (d in 6..14) if (red[i + d * w]) { bm[i] = true; break }
-                }
-                if (cream[i - 1] && gray[i + 3]) {
-                    for (d in 4..12) if (red[i + d]) { rm[i] = true; break }
-                }
+                if (!dark[i]) continue
+                if (bright[i + 3 * w] && bright[i + 5 * w]) tm[i] = true
+                if (bright[i + 3] && bright[i + 5]) lm[i] = true
             }
         }
 
@@ -87,16 +83,18 @@ object Vision {
         for (y in y0 until y1) {
             var x = 0
             while (x < w) {
-                if (bm[y * w + x]) {
+                if (tm[y * w + x]) {
                     val s = x
-                    while (x < w && bm[y * w + x]) x++
-                    if (x - s >= 15) runs.add(Run(y, s, x))
+                    while (x < w && tm[y * w + x]) x++
+                    if (x - s >= 12) runs.add(Run(y, s, x))
                 } else x++
             }
         }
 
-        val longs = runs.map { it.x1 - it.x0 }.filter { it >= 40 }.sorted()
-        val unit = if (longs.isEmpty()) 98f else longs[longs.size / 2].toFloat()
+        val longs = runs.map { it.x1 - it.x0 }.filter { it >= 60 }.sorted()
+        val unit = if (longs.isEmpty()) 110f else longs[longs.size / 2].toFloat()
+        val wf = (unit * 1.18f).toInt()
+        val hf = (unit * 1.40f).toInt()
 
         val cands = ArrayList<Run>()
         for (rn in runs) {
@@ -107,30 +105,39 @@ object Vision {
 
         val tiles = ArrayList<Tile>()
         for (c in cands) {
-            val left = (c.x0 - 0.16f * unit).toInt()
-            val right = (c.x1 + 0.10f * unit).toInt()
-            val top = (c.y - 1.58f * unit).toInt()
-            val bot = c.y
-            if (top < 0 || left < 0 || right >= w) continue
+            // 找左緣框線所在的那一欄
+            val ya = c.y + (0.11f * unit).toInt()
+            val yb = min(h - 1, c.y + (1.25f * unit).toInt())
+            var best = 0f; var bx = -1
+            for (x in max(0, c.x0 - (0.15f * unit).toInt()) until c.x0 - 2) {
+                if (x + 1 >= w) break
+                var n = 0
+                for (y in ya until yb) if (lm[y * w + x] || lm[y * w + x + 1]) n++
+                val f = n.toFloat() / max(1, yb - ya)
+                if (f > best) { best = f; bx = x }
+            }
+            if (best < 0.6f || bx < 0) continue
 
-            // 是否被別的牌壓住：內部出現別張牌的下緣或右緣
-            val ix0 = left + 6; val ix1 = right - (0.08f * unit).toInt()
-            val iy0 = top + (0.08f * unit).toInt(); val iy1 = bot - 6
+            val left = bx; val top = c.y
+            val right = left + wf; val bot = top + hf
+            if (right >= w || bot >= h) continue
+
+            // 是否被更上層的牌壓住：牌面內部出現別張牌的上緣或左緣
+            val ix0 = left + 8; val ix1 = right - 4
+            val iy0 = top + 8; val iy1 = bot - 8
             var cov = false
             for (o in runs) {
                 if (o.y < iy0 || o.y > iy1) continue
-                val ov = min(o.x1, ix1) - max(o.x0, ix0)
-                if (ov >= 0.12f * unit) { cov = true; break }
+                if (min(o.x1, ix1) - max(o.x0, ix0) >= 0.25f * unit) { cov = true; break }
             }
             if (!cov) {
                 loop@ for (x in ix0 until ix1) {
                     var n = 0
-                    for (y in iy0 until iy1) if (rm[y * w + x]) n++
-                    if (n >= 0.12f * unit) { cov = true; break@loop }
+                    for (y in iy0 until iy1) if (lm[y * w + x]) n++
+                    if (n >= 0.5f * unit) { cov = true; break@loop }
                 }
             }
 
-            // 左右是否有相鄰的牌
             fun frac(xa0: Int, xb0: Int): Float {
                 val xa = max(0, xa0); val xb = min(w, xb0)
                 if (xb - xa < 3) return 0f
@@ -146,7 +153,7 @@ object Vision {
                 }
                 return if (tot == 0) 0f else hit.toFloat() / tot
             }
-            val ln = frac(left - (0.3f * unit).toInt(), left - 2) > 0.6f
+            val ln = frac(left - (0.3f * unit).toInt(), left - 3) > 0.6f
             val rnb = frac(right + (0.05f * unit).toInt(), right + (0.35f * unit).toInt()) > 0.6f
 
             val fw = right - left; val fh = bot - top
