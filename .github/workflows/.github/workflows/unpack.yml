@@ -1,0 +1,40 @@
+name: Unpack src.zip
+
+on:
+  push:
+    paths: ['src.zip']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  unpack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unzip and commit
+        run: |
+          unzip -o src.zip -d _unz -x '.github/*' '*/.github/*' \
+            'build/*' '*/build/*' '.gradle/*' '*/.gradle/*' '.idea/*' '*/.idea/*' 'local.properties' '*/local.properties'
+          if [ "$(ls -A _unz | wc -l)" = "1" ] && [ -d "_unz/$(ls -A _unz)" ]; then
+            SRC="_unz/$(ls -A _unz)"
+          else
+            SRC=_unz
+          fi
+          cp -a "$SRC"/. .
+          rm -rf _unz src.zip
+          chmod +x gradlew 2>/dev/null || true
+          git config user.name github-actions
+          git config user.email github-actions@users.noreply.github.com
+          git add -A
+          git update-index --chmod=+x gradlew 2>/dev/null || true
+          git commit -m "Unpack src.zip" || echo "沒有變更"
+          git push
+
+      - name: Trigger build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run build.yml --ref ${{ github.ref_name }}
