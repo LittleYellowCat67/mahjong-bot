@@ -15,6 +15,7 @@ import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.widget.TextView
 import android.widget.Toast
+import android.view.WindowManager.LayoutParams
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -26,13 +27,21 @@ class BotService : AccessibilityService() {
     private var btn: TextView? = null
     private val main = Handler(Looper.getMainLooper())
     private val exec = Executors.newSingleThreadExecutor()
+    private lateinit var ads: AdCloser
+    private fun prefs() = getSharedPreferences("cfg", 0)
 
     override fun onServiceConnected() {
         Logger.init(this)
+        ads = AdCloser(this)
         addOverlay()
     }
 
-    override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && ::ads.isInitialized) {
+            val p = event.packageName?.toString() ?: return
+            ads.onWindow(p, event.className?.toString() ?: "", System.currentTimeMillis())
+        }
+    }
     override fun onInterrupt() {}
 
     override fun onDestroy() {
@@ -59,9 +68,11 @@ class BotService : AccessibilityService() {
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
+            flags = flags or LayoutParams.FLAG_KEEP_SCREEN_ON
             gravity = Gravity.TOP or Gravity.START
-            x = 10
-            y = (resources.displayMetrics.heightPixels * 0.105f).toInt()   // 托盤左邊的空地
+            // 預設放在下方「洗牌」和「提示」按鈕中間：bot 不會點那裡，也不在廣告四個角落（不會擋住廣告的關閉鈕）
+            x = (resources.displayMetrics.widthPixels * 0.33f).toInt()
+            y = (resources.displayMetrics.heightPixels * 0.915f).toInt()
         }
         var downX = 0f; var downY = 0f; var startX = 0; var startY = 0; var dragging = false
         v.setOnTouchListener { _, e ->
@@ -92,7 +103,9 @@ class BotService : AccessibilityService() {
         if (running) {
             running = false
             setBtn("▶")
-            Logger.log("手動停止")
+            Logger.log("=== 手動停止")
+            setRecording(false)
+            finishRecording(true, "stop")
         } else {
             running = true
             setBtn("■")
@@ -109,8 +122,10 @@ class BotService : AccessibilityService() {
     }
 
     private fun stop(reason: String) {
-        Logger.log("停止：$reason")
+        Logger.log("=== 停止：$reason")
         running = false
+        setRecording(false)
+        finishRecording(true, "stop")
         toast("停止：$reason")
     }
 
@@ -150,10 +165,56 @@ class BotService : AccessibilityService() {
         latch.await(2, TimeUnit.SECONDS)
     }
 
+    // ---------- 錄影（沿用 JellyBot 規則：只錄關卡畫面；廣告、彈窗、過場剪掉；輸掉的那局刪除，過關和手動停止保留） ----------
+
+    @Volatile private var lastGameNs = 0L
+    private var recWarned = false
+
+    private fun setRecording(on: Boolean) {
+        val cap = CaptureService.instance
+        if (cap == null) {
+            if (on && prefs().getBoolean("record", true) && !recWarned) { recWarned = true; Logger.log("錄影：沒有開啟螢幕擷取（App 裡按「開始螢幕擷取」），這次不錄") }
+            return
+        }
+        if (!prefs().getBoolean("record", true)) { if (cap.recorder != null) finishRecording(true, null); return }
+        if (on && running && cap.recorder == null) cap.startRecorder()
+        cap.recorder?.setActive(on && running)
+    }
+
+    private fun finishRecording(save: Boolean, tag: String?) {
+        val cap = CaptureService.instance ?: return
+        val r = cap.detachRecorder() ?: return
+        val end = lastGameNs
+        Thread {
+            val name = try { r.finish(save, tag, end) } catch (e: Throwable) { Logger.log("錄影：存檔失敗 $e"); null }
+            if (name != null) toast("錄影已存：$name")
+        }.start()
+    }
+
+    /** 畫面來源：有開螢幕擷取（MediaProjection）就用它，沒有就用無障礙截圖。 */
+    private fun grabFull(): Bitmap? {
+        val cap = CaptureService.instance
+        if (cap != null) {
+            val img = cap.grab() ?: return null
+            return Bitmap.createBitmap(img.px, img.w, img.h, Bitmap.Config.ARGB_8888)
+        }
+        return capture()
+    }
+
+    private fun fullImg(): Img? {
+        CaptureService.instance?.grab()?.let { return it }
+        val b = capture() ?: return null
+        val px = IntArray(b.width * b.height)
+        b.getPixels(px, 0, b.width, 0, 0, b.width, b.height)
+        val img = Img(b.width, b.height, px)
+        b.recycle()
+        return img
+    }
+
     private class Shot(val small: Bitmap, val k: Float)
 
     private fun shoot(): Shot? {
-        val full = capture() ?: return null
+        val full = grabFull() ?: return null
         val sc = Vision.W.toFloat() / full.width
         val small = Bitmap.createScaledBitmap(full, Vision.W, (full.height * sc).toInt(), true)
         if (small !== full) full.recycle()  // 同尺寸時 createScaledBitmap 會回傳同一個物件
@@ -185,7 +246,9 @@ class BotService : AccessibilityService() {
 
     /** 右上角選單 → Restart（座標以寬 720 的截圖為準）。 */
     private fun restart(k: Float) {
-        Logger.log("重新開始本關")
+        Logger.log("=== 重新開始本關")
+        setRecording(false)
+        finishRecording(false, "lost")   // 輸掉的那局：刪除影片（規則照舊）
         tap(668f * k, 110f * k)
         Thread.sleep(1200)
         tap(565f * k, 1307f * k)
@@ -206,10 +269,45 @@ class BotService : AccessibilityService() {
         val black = ArrayList<Tile>()
         var lastCount = -1
         var lastTap: Tile? = null
+        var lastType = -1
         var lastTray = -1
+        var trayModel: MutableList<Int>? = null   // null = 不確定，改用畫面判讀（托盤清空後開始記錄）
+        var pairs = 0
+
+        var lastLevelTiles = 99
+        var lastFgWarn = 0L
 
         while (running) {
             Thread.sleep(350)
+
+            // ---- 廣告／商店（沿用 JellyBot 的 AdCloser）：一定在遊戲邏輯之前
+            val tNow = System.currentTimeMillis()
+            if (prefs().getBoolean("adClose", true)) {
+                val ctx = ads.context(tNow)
+                if (ctx != AdCloser.Ctx.NONE) {
+                    setRecording(false)
+                    val img = fullImg()
+                    val d = ads.step(ctx, img, tNow) { x, y -> tap(x.toFloat(), y.toFloat()); true }
+                    if (d < 0) { stop(ads.lastNote); break }
+                    setBtn("■ 廣告")
+                    prevSig = null; lastTap = null
+                    Thread.sleep(d)
+                    continue
+                } else if (ads.inEpisode()) {
+                    ads.endEpisode("game in front: ${ads.fgCls.substringAfterLast('.')}")
+                    setBtn("■")
+                }
+            }
+            // 前景不是遊戲（例如你切到別的 App）：什麼都不點
+            if (ads.gamePkg.isNotEmpty() && ads.fgPkg.isNotEmpty() && ads.fgPkg != ads.gamePkg) {
+                if (tNow - lastFgWarn > 10_000) { lastFgWarn = tNow; Logger.log("前景是 ${ads.fgPkg}，不是遊戲 → 等待") }
+                setRecording(false)
+                setBtn("■ 等待")
+                prevSig = null
+                Thread.sleep(700)
+                continue
+            }
+
             val s = shoot()
             if (s == null) {
                 if (++failShots >= 5) { stop("連續截圖失敗"); break }
@@ -228,20 +326,42 @@ class BotService : AccessibilityService() {
             }
             unstable = 0
 
+            val t0 = System.currentTimeMillis()
             val a = Vision.analyze(s.small)
+            val tAnalyze = System.currentTimeMillis() - t0
             val trayN = a.tray.size
 
             if (a.tiles.size != lastCount) black.clear()
             lastCount = a.tiles.size
             val lt = lastTap
-            if (lt != null && trayN == lastTray && a.tiles.any { it.near(lt) }) {
-                black.add(lt)
-                Logger.log("  上一張沒反應，標記鎖住 (${lt.l},${lt.t})")
+            if (lt != null) {
+                val gone = a.tiles.none { it.near(lt) }
+                if (!gone && trayN == lastTray) {
+                    black.add(lt)
+                    Logger.log("  結果：上一張沒反應，標記鎖住 (${lt.l},${lt.t})")
+                } else {
+                    // 更新托盤記錄
+                    val m = trayModel
+                    if (m != null && lastType >= 0) {
+                        val idx = m.indexOf(lastType)
+                        if (idx >= 0) { m.removeAt(idx); pairs++ } else m.add(lastType)
+                    }
+                    if (m != null && m.size != trayN) {
+                        Logger.log("  結果：托盤記錄 ${m} 和畫面 $trayN 張不一致，改用畫面判讀")
+                        trayModel = null
+                    } else Logger.log("  結果：成功，托盤=${trayModel ?: "?"}，已消 $pairs 對")
+                }
             }
             lastTap = null
+            if (trayN == 0 && trayModel == null) trayModel = ArrayList()   // 托盤空了就能重新記錄
 
             // 不在關卡畫面（過關、輸了、廣告、選單）：不亂點，每 2 秒存一張圖
             if (a.tiles.isEmpty() && trayN == 0) {
+                setRecording(false)
+                if (idle == 0 && lastLevelTiles <= 4) {
+                    Logger.log("=== 過關？（離開關卡前只剩 $lastLevelTiles 張牌）")
+                    finishRecording(true, "win")
+                }
                 if (idle % 4 == 0) {
                     step++
                     Logger.saveFrame(step, s.small)
@@ -251,24 +371,35 @@ class BotService : AccessibilityService() {
                 setBtn("■ 等待")
                 continue
             }
-            if (idle > 0) { idle = 0; black.clear(); setBtn("■") }
+            if (idle > 0) {
+                idle = 0; black.clear(); setBtn("■")
+                trayModel = if (trayN == 0) ArrayList() else null
+                Logger.log("回到關卡畫面（托盤 $trayN 張）")
+            }
+
+            // 關卡畫面：這是遊戲本體（記下遊戲的 activity），開始／繼續錄影
+            ads.markGame()
+            lastGameNs = System.nanoTime()
+            lastLevelTiles = a.tiles.size
+            setRecording(true)
 
             step++
-            val plan = Planner.plan(a, black)
+            val t1 = System.currentTimeMillis()
+            val plan = Planner.plan(a, black, trayModel)
+            val tPlan = System.currentTimeMillis() - t1
             Logger.saveFrame(step, s.small)
-            Logger.log("  牌：" + a.tiles.joinToString(" ") { t ->
-                val st = when { t.covered -> "壓"; t.sideLocked -> "夾"; black.any { it.near(t) } -> "鎖"; else -> "可" }
-                "$st(${t.l},${t.t})"
-            })
-            Logger.log("#$step 牌=${a.tiles.size} 托盤=$trayN unit=${a.unit} → ${plan.why}" +
-                (plan.tile?.let { " 點(${it.l},${it.t})" } ?: ""))
+            Logger.log("#$step 牌=${a.tiles.size} 托盤=$trayN unit=${a.unit} 分析=${tAnalyze}ms 規劃=${tPlan}ms 截圖=frames/%05d.jpg".format(step))
+            Logger.log(plan.detail)
+            Logger.log("  → ${plan.why}" + (plan.tile?.let { " 點(${it.l},${it.t}) 螢幕座標(${(it.cx * s.k).toInt()},${(it.cy * s.k).toInt()})" } ?: ""))
 
             val pick = plan.tile
             if (pick == null) {
                 if (++noMove >= 3) {
                     if (restarts >= 20) { stop("已重開 20 次仍卡住"); break }
                     restarts++
+                    Logger.log("  卡住：托盤=${trayModel ?: "?"}，本局已消 $pairs 對，第 $restarts 次重開")
                     restart(s.k)
+                    trayModel = ArrayList(); pairs = 0
                     noMove = 0
                     prevSig = null
                 }
@@ -277,6 +408,7 @@ class BotService : AccessibilityService() {
             noMove = 0
             tap(pick.cx * s.k, pick.cy * s.k)
             lastTap = pick
+            lastType = plan.type
             lastTray = trayN
             prevSig = null
             Thread.sleep(500)

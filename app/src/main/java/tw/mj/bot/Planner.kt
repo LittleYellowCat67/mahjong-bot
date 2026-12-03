@@ -1,5 +1,9 @@
 package tw.mj.bot
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
 import kotlin.math.abs
 
 /**
@@ -11,7 +15,7 @@ import kotlin.math.abs
  * 3. 往後模擬幾步（DFS）：拿掉壓在上面的牌 → 下面的牌變可點；拿掉左右鄰居 → 被夾住的牌變可點。
  *    挑「消掉最多對、托盤留最少單牌」的第一步。
  */
-class Plan(val tile: Tile?, val why: String)
+class Plan(val tile: Tile?, val type: Int, val why: String, val detail: String)
 
 object Planner {
     private const val SLOTS = 4
@@ -24,6 +28,30 @@ object Planner {
     private val lib = ArrayList<LibEntry>()
 
     val libSize: Int get() = lib.size
+
+    fun resetLibrary() = synchronized(lib) { lib.clear() }
+
+    /** 圖庫縮圖表（匯出 log 時一起存，方便核對種類有沒有分錯）。 */
+    fun libSheet(): Bitmap? = synchronized(lib) {
+        if (lib.isEmpty()) return null
+        val sc = 3; val cw = Vision.GW * sc; val ch = Vision.GH * sc + 30
+        val cols = 8; val rows = (lib.size + cols - 1) / cols
+        val b = Bitmap.createBitmap(cols * cw, rows * ch, Bitmap.Config.ARGB_8888)
+        val c = Canvas(b)
+        c.drawColor(Color.DKGRAY)
+        val p = Paint().apply { color = Color.WHITE; textSize = 24f; isAntiAlias = true }
+        for ((k, e) in lib.withIndex()) {
+            val ox = (k % cols) * cw; val oy = (k / cols) * ch
+            for (y in 0 until Vision.GH) for (x in 0 until Vision.GW) {
+                val o = (y * Vision.GW + x) * 3
+                if (o + 2 >= e.face.size) continue
+                val col = Color.rgb(e.face[o], e.face[o + 1], e.face[o + 2])
+                for (dy in 0 until sc) for (dx in 0 until sc) b.setPixel(ox + x * sc + dx, oy + y * sc + dy, col)
+            }
+            c.drawText("#${e.type}", ox + 4f, oy + Vision.GH * sc + 24f, p)
+        }
+        b
+    }
 
     private fun overlap(a: Tile, b: Tile) = a.l < b.r && b.l < a.r && a.t < b.b && b.t < a.b
 
@@ -57,7 +85,11 @@ object Planner {
         return if (t1 >= 0 && b1 < GUESS_MAX && b2 - b1 >= GUESS_MARGIN) t1 to b1 else -1 to b1
     }
 
-    fun plan(a: Analysis, black: List<Tile>): Plan {
+    /**
+     * @param trayModel bot 自己記錄的托盤內容（每次點牌後更新）；張數和畫面上一致時優先採用，
+     *                  因為托盤的牌比較小，用畫面比對容易認錯。
+     */
+    fun plan(a: Analysis, black: List<Tile>, trayModel: List<Int>?): Plan = synchronized(lib) {
         val tiles = a.tiles.take(63)
         val n = tiles.size
 
@@ -71,17 +103,20 @@ object Planner {
             if (g >= 0) { type[i] = g; guessed[i] = true; guessLog.append(" (${tiles[i].l},${tiles[i].t})=#$g/%.0f".format(d)) }
         }
 
-        val tray = ArrayList<Int>()
+        val trayVision = ArrayList<Int>()
+        val trayLog = StringBuilder()
         for ((k, s) in a.tray.withIndex()) {
             var t = -1; var bd = Float.MAX_VALUE
             for (e in lib) { val d = Vision.dist(e.sym, s.feat); if (d < bd) { bd = d; t = e.type } }
+            trayLog.append(" 第${s.index + 1}格→#$t/%.0f".format(bd))
             if (bd >= Vision.MATCH) {
-                // 圖庫沒有：和托盤前面的牌比，一樣就同種
                 val prev = (0 until k).firstOrNull { Vision.dist(a.tray[it].feat, s.feat) < Vision.MATCH }
-                t = if (prev != null) tray[prev] else 1000 + k
+                t = if (prev != null) trayVision[prev] else 1000 + k
             }
-            tray.add(t)
+            trayVision.add(t)
         }
+        val useModel = trayModel != null && trayModel.size == a.tray.size
+        val tray: List<Int> = if (useModel) trayModel!! else trayVision
 
         // 2. 左右相鄰關係
         val pitch = a.unit * 1.18f
@@ -140,6 +175,7 @@ object Planner {
         var bestI = -1
         var bestV = -Float.MAX_VALUE
         var bestMatch = false
+        val cands = ArrayList<Triple<Int, Float, Boolean>>()
         for (i in 0 until n) {
             if (!isFree(i, 0L)) continue
             val idx = tray.indexOf(type[i])
@@ -151,12 +187,37 @@ object Planner {
                 if (tray.size >= SLOTS - 1) continue
                 v = dfs(bit(i), tray + type[i], DEPTH - 1, 0, reveal[i])
             }
+            cands.add(Triple(i, v, idx >= 0))
             if (v > bestV) { bestV = v; bestI = i; bestMatch = idx >= 0 }
         }
 
-        val info = " 圖庫=${lib.size} 托盤種類=$tray 猜=${guessed.count { it }}$guessLog"
-        if (bestI < 0) return Plan(null, "沒有不會塞滿托盤的步$info")
-        val why = (if (bestMatch) "配托盤" else "放入托盤") + " #${type[bestI]} 評分=%.1f 搜尋=%d".format(bestV, nodes) + info
-        return Plan(tiles[bestI], why)
+        // ---- log 用的詳細資訊 ----
+        val d = StringBuilder()
+        d.append("  托盤：畫面=$trayVision").append(if (trayModel != null) " 記錄=$trayModel" else "")
+            .append(if (useModel) " (採用記錄)" else " (採用畫面)").append(trayLog).append('\n')
+        d.append("  牌（狀態 種類 座標）：")
+        for (i in 0 until n) {
+            val t = tiles[i]
+            val st = when { locked[i] -> "鎖"; t.covered -> "壓"; t.sideLocked -> "夾"; else -> "可" }
+            val ty = when { type[i] < 0 -> "?"; guessed[i] -> "#${type[i]}猜"; else -> "#${type[i]}" }
+            d.append(" $st$ty(${t.l},${t.t})")
+            if (t.covered) d.append("[壓於").append(t.coverers.joinToString(",") { "${tiles.getOrNull(it)?.l},${tiles.getOrNull(it)?.t}" }).append("]")
+        }
+        d.append('\n')
+        if (guessLog.isNotEmpty()) d.append("  部分比對（座標=種類/距離）：").append(guessLog).append('\n')
+        // 每種牌：場上張數 / 可點張數
+        val byType = HashMap<Int, IntArray>()
+        for (i in 0 until n) if (type[i] >= 0) {
+            val c = byType.getOrPut(type[i]) { IntArray(2) }
+            c[0]++; if (isFree(i, 0L)) c[1]++
+        }
+        d.append("  種類統計（種類:看得到/可點）：").append(byType.entries.sortedBy { it.key }.joinToString(" ") { "#${it.key}:${it.value[0]}/${it.value[1]}" }).append('\n')
+        d.append("  候選（評分）：").append(cands.sortedByDescending { it.second }.take(5).joinToString(" ") {
+            "(${tiles[it.first].l},${tiles[it.first].t})#${type[it.first]}${if (it.third) "配" else "放"}=%.1f".format(it.second)
+        }).append(" 搜尋節點=$nodes 圖庫=${lib.size}")
+
+        if (bestI < 0) return Plan(null, -1, "沒有不會塞滿托盤的步", d.toString())
+        val why = (if (bestMatch) "配托盤" else "放入托盤") + " #${type[bestI]} 評分=%.1f".format(bestV)
+        return Plan(tiles[bestI], type[bestI], why, d.toString())
     }
 }
