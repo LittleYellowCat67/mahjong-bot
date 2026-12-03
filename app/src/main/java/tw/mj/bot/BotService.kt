@@ -182,11 +182,18 @@ class BotService : AccessibilityService() {
                 }
                 if (t1 != null) why = "成對 d=%.1f".format(best)
             }
-            // 3. 單張先放托盤（它的另一張在盤面上看得到）
-            if (t1 == null && trayN <= 1) {
-                for (f in free) {
-                    val twin = a.tiles.any { o -> o !== f && Vision.dist(o.feat, f.feat) < Vision.MATCH }
-                    if (twin) { t1 = f; why = "單張先放托盤"; break }
+            // 3. 沒有成對可消 → 先放一張到托盤（托盤最多留 2 張單牌，保留 2 格給成對）
+            if (t1 == null && trayN <= 1 && free.isNotEmpty()) {
+                val withTwin = free.firstOrNull { f ->
+                    a.tiles.any { o -> o !== f && Vision.dist(o.feat, f.feat) < Vision.MATCH }
+                }
+                if (withTwin != null) {
+                    t1 = withTwin; why = "單張（另一半看得到）"
+                } else {
+                    // 優先拿壓住最多張牌的那張，拿掉後能露出更多牌
+                    fun score(f: Tile) = a.tiles.count { o -> o !== f && o.covered && overlaps(f, o) }
+                    val pick = free.maxByOrNull { score(it) }!!
+                    t1 = pick; why = "單張（壓住 ${score(pick)} 張）"
                 }
             }
 
@@ -227,6 +234,9 @@ class BotService : AccessibilityService() {
             }
         }
     }
+
+    private fun overlaps(a: Tile, b: Tile) =
+        a.l < b.r && b.l < a.r && a.t < b.b && b.t < a.b
 
     private fun annotate(src: Bitmap, a: Analysis, black: List<Tile>, t1: Tile?, t2: Tile?): Bitmap {
         val b = src.copy(Bitmap.Config.ARGB_8888, true)
