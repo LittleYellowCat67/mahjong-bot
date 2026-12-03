@@ -3,6 +3,7 @@ package tw.mj.bot
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
+import android.net.Uri
 import android.provider.MediaStore
 import java.io.File
 import java.text.SimpleDateFormat
@@ -46,16 +47,16 @@ object Logger {
         File(d, "frames").mkdirs()
     }
 
-    /** 打包成 zip 存到「下載」資料夾，回傳檔名。 */
+    /** 打包成 zip 存到「下載」資料夾，回傳 (檔名, uri)。 */
     @Synchronized
-    fun export(c: Context): String {
-        val d = dir ?: return "尚未初始化"
+    fun export(c: Context): Pair<String, Uri?> {
+        val d = dir ?: return "尚未初始化" to null
         val name = "mahjongbot_log_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".zip"
         val cv = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, name)
             put(MediaStore.Downloads.MIME_TYPE, "application/zip")
         }
-        val uri = c.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv) ?: return "建立檔案失敗"
+        val uri = c.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv) ?: return "建立檔案失敗" to null
         c.contentResolver.openOutputStream(uri)?.use { os ->
             ZipOutputStream(os).use { z ->
                 d.walkTopDown().filter { it.isFile }.forEach { f ->
@@ -65,6 +66,6 @@ object Logger {
                 }
             }
         }
-        return name
+        return name to uri
     }
 }

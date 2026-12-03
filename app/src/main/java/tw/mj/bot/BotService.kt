@@ -15,6 +15,7 @@ import android.view.Gravity
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.widget.TextView
+import android.widget.Toast
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -76,7 +77,10 @@ class BotService : AccessibilityService() {
             running = true
             setBtn("■")
             Logger.log("===== 開始 =====")
-            worker = Thread { runCatching { loop() }.onFailure { Logger.log("例外：" + it.stackTraceToString()) }
+            worker = Thread { runCatching { loop() }.onFailure {
+                    Logger.log("例外：" + it.stackTraceToString())
+                    toast("例外：${it.javaClass.simpleName}: ${it.message}")
+                }
                 running = false; setBtn("▶") }.also { it.start() }
         }
     }
@@ -84,7 +88,10 @@ class BotService : AccessibilityService() {
     private fun stop(reason: String) {
         Logger.log("停止：$reason")
         running = false
+        toast("停止：$reason")
     }
+
+    private fun toast(s: String) = main.post { Toast.makeText(this, s, Toast.LENGTH_LONG).show() }
 
     // ---------- 截圖 / 點擊 ----------
 
@@ -140,10 +147,16 @@ class BotService : AccessibilityService() {
         var empty = 0
         val black = ArrayList<Tile>()
         var lastCount = -1
+        var failShots = 0
 
         while (running) {
             Thread.sleep(450)
-            val s = shoot() ?: continue
+            val s = shoot()
+            if (s == null) {
+                if (++failShots >= 5) { stop("連續截圖失敗"); break }
+                continue
+            }
+            failShots = 0
             val a = s.a
             step++
             if (a.tiles.size != lastCount) { black.clear(); lastCount = a.tiles.size }
