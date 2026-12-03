@@ -267,6 +267,20 @@ class BotService : AccessibilityService() {
         Thread.sleep(3000)
     }
 
+    /**
+     * Vita 的 Out of space 彈窗內也有四張「托盤示意牌」。它們縮小到 unit 約 77，
+     * 不是盤面（正常盤面約 105~108）；不能把這四張再送進規劃器。依使用者設定，
+     * 一律按下方 Restart，絕不碰綠色 Revive。
+     */
+    private fun restartOutOfSpace(k: Float) {
+        Logger.log("=== OUT OF SPACE：按 Restart（不按 Revive）")
+        pauseRecordingFrom(lastGameNs)
+        finishRecording(false, "lost")
+        // 720 寬基準：Restart 的安全中心；綠色 Revive 位於上方約 y=930。
+        if (!tap(360f * k, 1090f * k)) Logger.log("Out of space：Restart 手勢未送達，下一輪重試")
+        Thread.sleep(3000)
+    }
+
     // ---------- 主迴圈 ----------
     // 每輪：截圖 → 畫面沒在動才分析 → 規劃 → 點一張 → 下一輪確認結果。
 
@@ -343,6 +357,17 @@ class BotService : AccessibilityService() {
             val tAnalyze = System.currentTimeMillis() - t0
             val trayN = a.tray.size
 
+            // 失敗彈窗的四張縮小示意牌曾被當成盤面，造成 bot 點到彈窗內部並把
+            // 示意牌加進黑名單。正常盤面不會有這個 unit，因此先於任何盤面邏輯處理。
+            if (a.tiles.size in 3..5 && a.unit < 90f) {
+                Logger.log("偵測到 Out of space 示意牌：牌=${a.tiles.size} unit=${a.unit} → Restart")
+                s.small.recycle()
+                restartOutOfSpace(s.k)
+                black.clear(); lastCount = -1; lastTap = null; lastType = -1; lastTray = -1
+                trayModel = ArrayList(); pairs = 0; noMove = 0; prevSig = null
+                continue
+            }
+
             if (a.tiles.size != lastCount) black.clear()
             lastCount = a.tiles.size
             val lt = lastTap
@@ -411,6 +436,8 @@ class BotService : AccessibilityService() {
                     restarts++
                     Logger.log("  卡住：托盤=${trayModel ?: "?"}，本局已消 $pairs 對，第 $restarts 次重開")
                     restart(s.k)
+                    // 每次重開都是新局；前一局沒反應的座標絕不能沿用。
+                    black.clear(); lastCount = -1; lastTap = null; lastType = -1; lastTray = -1
                     trayModel = ArrayList(); pairs = 0
                     noMove = 0
                     prevSig = null

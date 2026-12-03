@@ -37,7 +37,7 @@ object Vision {
     const val W = 720
     // 同一牌在不同位置會有 1~2 格裁切偏移、陰影與縮放差異；舊門檻 30 會把
     // 同一張花牌／字牌拆成新種類。不同圖案仍遠高於此值，因此提高合併門檻。
-    const val MATCH = 42f
+    const val MATCH = 50f
 
     fun dist(a: Feat?, b: Feat?): Float {
         if (a == null || b == null) return Float.MAX_VALUE
@@ -51,10 +51,16 @@ object Vision {
                 val bx = x + dx; val by = y + dy
                 if (bx !in 1 until 15 || by !in 1 until 15) continue
                 val oa = (y * 16 + x) * 3; val ob = (by * 16 + bx) * 3
-                s += abs(a.v[oa] - b.v[ob]) + abs(a.v[oa + 1] - b.v[ob + 1]) + abs(a.v[oa + 2] - b.v[ob + 2])
-                n += 3
+                val ar = a.v[oa]; val ag = a.v[oa + 1]; val ab = a.v[oa + 2]
+                val br = b.v[ob]; val bg = b.v[ob + 1]; val bb = b.v[ob + 2]
+                // 不直接比 RGB 亮度（同一張牌的陰影會改變它），而是以色相差
+                // 為主、亮度為輕微輔助。紅／綠／藍／黑的圖案仍能清楚分開。
+                val hue = abs((ar - ag) - (br - bg)) + abs((ag - ab) - (bg - bb))
+                val light = abs((ar + ag + ab) - (br + bg + bb)) / 12
+                s += hue + light
+                n++
             }
-            if (n > 0) best = min(best, s.toFloat() / n)
+            if (n > 0) best = min(best, s.toFloat() / (n * 2.25f))
         }
         return best + 45f * abs(ln(a.asp / b.asp))
     }

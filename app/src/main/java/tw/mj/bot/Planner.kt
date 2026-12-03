@@ -203,6 +203,12 @@ object Planner {
         var bestV = -Float.MAX_VALUE
         var bestMatch = false
         val cands = ArrayList<Triple<Int, Float, Boolean>>()
+        // 盤面上現在就能拿的同類牌是零風險配對：第一張進托盤後，第二張可立刻
+        // 消除。舊 DFS 會把它和未知單牌評成接近分數，導致托盤累積無關的三種類。
+        val freeSame = IntArray(n)
+        for (i in 0 until n) if (type[i] >= 0 && isFree(i, 0L)) {
+            for (j in 0 until n) if (i != j && type[j] == type[i] && isFree(j, 0L)) freeSame[i]++
+        }
         for (i in 0 until n) {
             if (!isFree(i, 0L)) continue
             val idx = tray.indexOf(type[i])
@@ -214,8 +220,11 @@ object Planner {
                 if (tray.size >= SLOTS - 1) continue
                 v = dfs(bit(i), tray + type[i], DEPTH - 1, 0, reveal[i])
             }
-            cands.add(Triple(i, v, idx >= 0))
-            if (v > bestV) { bestV = v; bestI = i; bestMatch = idx >= 0 }
+            // 托盤空時，優先啟動已確認的盤面配對；有托盤牌時仍由配托盤優先。
+            val pairBonus = if (tray.isEmpty() && freeSame[i] > 0) 100f else 0f
+            val scored = v + pairBonus
+            cands.add(Triple(i, scored, idx >= 0))
+            if (scored > bestV) { bestV = scored; bestI = i; bestMatch = idx >= 0 }
         }
 
         // ---- log 用的詳細資訊 ----
@@ -256,7 +265,11 @@ object Planner {
             }
             return Plan(null, -1, "沒有不會塞滿托盤的步", d.toString())
         }
-        val why = (if (bestMatch) "配托盤" else "放入托盤") + " #${type[bestI]} 評分=%.1f".format(bestV)
+        val why = when {
+            bestMatch -> "配托盤 #${type[bestI]}"
+            tray.isEmpty() && freeSame[bestI] > 0 -> "盤面成對（優先）#${type[bestI]}"
+            else -> "放入托盤 #${type[bestI]}"
+        } + " 評分=%.1f".format(bestV)
         return Plan(tiles[bestI], type[bestI], why, d.toString())
     }
 }
