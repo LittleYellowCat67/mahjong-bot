@@ -12,6 +12,13 @@ class Tile(
     val covered: Boolean, val leftN: Boolean, val rightN: Boolean,
     val feat: Feat?
 ) {
+    /** 整個牌面縮成 32x40 的 RGB，用來和「圖庫」做部分比對 */
+    var face: IntArray = IntArray(0)
+    /** 壓在這張牌上面、而且偵測得到的牌（索引） */
+    val coverers = ArrayList<Int>()
+    /** 牌面 32x40 格中，沒被壓住、看得到的格子 */
+    var vis: BooleanArray = BooleanArray(0)
+
     val cx: Int get() = (l + r) / 2
     val cy: Int get() = (t + b) / 2
     val sideLocked: Boolean get() = leftN && rightN
@@ -112,7 +119,7 @@ object Vision {
         for (c in cands) {
             // 找左緣框線所在的那一欄
             val ya = c.y + (0.11f * unit).toInt()
-            val yb = min(h - 1, c.y + (1.25f * unit).toInt())
+            val yb = min(h - 1, c.y + (0.5f * unit).toInt())   // 只看上半段：被壓住的牌左緣下半會被蓋掉
             var best = 0f; var bx = -1
             for (x in max(0, c.x0 - (0.15f * unit).toInt()) until c.x0 - 2) {
                 if (x + 1 >= w) break
@@ -165,8 +172,29 @@ object Vision {
             tiles.add(Tile(left, top, right, bot, cov, ln, rnb, feat))
         }
 
+        // 牌面網格、壓在上面的牌、看得到的範圍
+        for (t in tiles) t.face = feature(px, w, t.l, t.t, t.r, t.b, GW, GH)
+        for ((i, t) in tiles.withIndex()) {
+            val vis = BooleanArray(GW * GH) { true }
+            for ((j, o) in tiles.withIndex()) {
+                if (i == j) continue
+                if (o.t > t.t + 5 && o.t < t.b && o.l < t.r && o.r > t.l) {
+                    t.coverers.add(j)
+                    val fw = (t.r - t.l).toFloat(); val fh = (t.b - t.t).toFloat()
+                    val x0 = ((max(o.l, t.l) - t.l) * GW / fw).toInt() - 1
+                    val x1 = ((min(o.r, t.r) - t.l) * GW / fw).toInt() + 1
+                    val y0 = ((o.t - t.t) * GH / fh).toInt() - 1
+                    for (y in max(0, y0) until GH) for (x in max(0, x0) until min(GW, x1)) vis[y * GW + x] = false
+                }
+            }
+            t.vis = vis
+        }
+
         return Analysis(w, h, unit, tiles, readTray(px, w, h))
     }
+
+    const val GW = 32
+    const val GH = 40
 
     /** 托盤：4 格，位於 x 190~530、y 152~262（寬 720 座標）。 */
     private fun readTray(px: IntArray, w: Int, h: Int): List<TraySlot> {
@@ -215,24 +243,23 @@ object Vision {
         if (ry.size < 3 || rx.size < 3) return null
         val sx0 = ix0 + rx.first(); val sx1 = ix0 + rx.last() + 1
         val sy0 = iy0 + ry.first(); val sy1 = iy0 + ry.last() + 1
-        val v = feature(px, w, sx0, sy0, sx1, sy1)
+        val v = feature(px, w, sx0, sy0, sx1, sy1, 16, 16)
         return Feat(v, (sx1 - sx0).toFloat() / (sy1 - sy0))
     }
 
-    /** 區域平均縮成 16x16 RGB。 */
-    private fun feature(px: IntArray, w: Int, x0: Int, y0: Int, x1: Int, y1: Int): IntArray {
-        val g = 16
-        val f = IntArray(g * g * 3)
+    /** 區域平均縮成 gw x gh 的 RGB。 */
+    private fun feature(px: IntArray, w: Int, x0: Int, y0: Int, x1: Int, y1: Int, gw: Int, gh: Int): IntArray {
+        val f = IntArray(gw * gh * 3)
         val bw = max(1, x1 - x0); val bh = max(1, y1 - y0)
-        for (gy in 0 until g) for (gx in 0 until g) {
-            val sx0 = x0 + gx * bw / g; val sx1 = max(sx0 + 1, x0 + (gx + 1) * bw / g)
-            val sy0 = y0 + gy * bh / g; val sy1 = max(sy0 + 1, y0 + (gy + 1) * bh / g)
+        for (gy in 0 until gh) for (gx in 0 until gw) {
+            val sx0 = x0 + gx * bw / gw; val sx1 = max(sx0 + 1, x0 + (gx + 1) * bw / gw)
+            val sy0 = y0 + gy * bh / gh; val sy1 = max(sy0 + 1, y0 + (gy + 1) * bh / gh)
             var r = 0; var gg = 0; var b = 0; var n = 0
             for (y in sy0 until sy1) for (x in sx0 until sx1) {
                 val c = px[y * w + x]
                 r += (c shr 16) and 255; gg += (c shr 8) and 255; b += c and 255; n++
             }
-            val o = (gy * g + gx) * 3
+            val o = (gy * gw + gx) * 3
             f[o] = r / n; f[o + 1] = gg / n; f[o + 2] = b / n
         }
         return f

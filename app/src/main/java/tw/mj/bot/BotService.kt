@@ -3,15 +3,14 @@ package tw.mj.bot
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.os.Handler
 import android.os.Looper
 import android.view.Display
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.widget.TextView
@@ -19,11 +18,11 @@ import android.widget.Toast
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 
 class BotService : AccessibilityService() {
 
     @Volatile private var running = false
-    private var worker: Thread? = null
     private var btn: TextView? = null
     private val main = Handler(Looper.getMainLooper())
     private val exec = Executors.newSingleThreadExecutor()
@@ -42,6 +41,8 @@ class BotService : AccessibilityService() {
         super.onDestroy()
     }
 
+    // ---------- 可拖動的開關按鈕 ----------
+
     private fun addOverlay() {
         val wm = getSystemService(WINDOW_SERVICE) as WindowManager
         val v = TextView(this).apply {
@@ -50,7 +51,6 @@ class BotService : AccessibilityService() {
             setTextColor(Color.WHITE)
             setBackgroundColor(0xAA000000.toInt())
             setPadding(28, 10, 28, 10)
-            setOnClickListener { toggle() }
         }
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -59,14 +59,34 @@ class BotService : AccessibilityService() {
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.END
-            x = 16; y = 20
+            gravity = Gravity.TOP or Gravity.START
+            x = 10
+            y = (resources.displayMetrics.heightPixels * 0.105f).toInt()   // 托盤左邊的空地
+        }
+        var downX = 0f; var downY = 0f; var startX = 0; var startY = 0; var dragging = false
+        v.setOnTouchListener { _, e ->
+            when (e.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = e.rawX; downY = e.rawY; startX = lp.x; startY = lp.y; dragging = false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = e.rawX - downX; val dy = e.rawY - downY
+                    if (!dragging && (abs(dx) > 20 || abs(dy) > 20)) dragging = true
+                    if (dragging) {
+                        lp.x = startX + dx.toInt(); lp.y = startY + dy.toInt()
+                        wm.updateViewLayout(v, lp)
+                    }
+                }
+                MotionEvent.ACTION_UP -> if (!dragging) toggle()
+            }
+            true
         }
         wm.addView(v, lp)
         btn = v
     }
 
     private fun setBtn(s: String) = main.post { btn?.text = s }
+    private fun toast(s: String) = main.post { Toast.makeText(this, s, Toast.LENGTH_LONG).show() }
 
     private fun toggle() {
         if (running) {
@@ -77,11 +97,14 @@ class BotService : AccessibilityService() {
             running = true
             setBtn("■")
             Logger.log("===== 開始 =====")
-            worker = Thread { runCatching { loop() }.onFailure {
+            Thread {
+                runCatching { loop() }.onFailure {
                     Logger.log("例外：" + it.stackTraceToString())
                     toast("例外：${it.javaClass.simpleName}: ${it.message}")
                 }
-                running = false; setBtn("▶") }.also { it.start() }
+                running = false
+                setBtn("▶")
+            }.start()
         }
     }
 
@@ -90,8 +113,6 @@ class BotService : AccessibilityService() {
         running = false
         toast("停止：$reason")
     }
-
-    private fun toast(s: String) = main.post { Toast.makeText(this, s, Toast.LENGTH_LONG).show() }
 
     // ---------- 截圖 / 點擊 ----------
 
@@ -129,24 +150,59 @@ class BotService : AccessibilityService() {
         latch.await(2, TimeUnit.SECONDS)
     }
 
-    private class Shot(val a: Analysis, val small: Bitmap, val k: Float)
+    private class Shot(val small: Bitmap, val k: Float)
 
     private fun shoot(): Shot? {
         val full = capture() ?: return null
         val sc = Vision.W.toFloat() / full.width
         val small = Bitmap.createScaledBitmap(full, Vision.W, (full.height * sc).toInt(), true)
         if (small !== full) full.recycle()  // 同尺寸時 createScaledBitmap 會回傳同一個物件
-        return Shot(Vision.analyze(small), small, 1f / sc)
+        return Shot(small, 1f / sc)
+    }
+
+    /** 畫面縮圖指紋，用來判斷動畫是否結束（托盤 + 盤面範圍）。 */
+    private fun signature(b: Bitmap): IntArray {
+        val out = ArrayList<Int>()
+        var y = 140
+        while (y < b.height - 180) {
+            var x = 8
+            while (x < b.width) {
+                val c = b.getPixel(x, y)
+                out.add(((c shr 16) and 255) + ((c shr 8) and 255) + (c and 255))
+                x += 16
+            }
+            y += 16
+        }
+        return out.toIntArray()
+    }
+
+    private fun sigDiff(a: IntArray, b: IntArray): Float {
+        if (a.size != b.size) return 999f
+        var s = 0L
+        for (i in a.indices) s += abs(a[i] - b[i])
+        return s.toFloat() / a.size / 3f
+    }
+
+    /** 右上角選單 → Restart（座標以寬 720 的截圖為準）。 */
+    private fun restart(k: Float) {
+        Logger.log("重新開始本關")
+        tap(668f * k, 110f * k)
+        Thread.sleep(1200)
+        tap(565f * k, 1307f * k)
+        Thread.sleep(3000)
     }
 
     // ---------- 主迴圈 ----------
-    // 每一輪只點一張牌：點完等動畫，下一輪再看結果（成對的第二張由「配托盤」接手）。
+    // 每輪：截圖 → 畫面沒在動才分析 → 規劃 → 點一張 → 下一輪確認結果。
 
     private fun loop() {
         var step = 0
-        var stuck = 0
         var failShots = 0
         var idle = 0
+        var noMove = 0
+        var unstable = 0
+        var restarts = 0
+        var prevSig: IntArray? = null
         val black = ArrayList<Tile>()
         var lastCount = -1
         var lastTap: Tile? = null
@@ -160,24 +216,33 @@ class BotService : AccessibilityService() {
                 continue
             }
             failShots = 0
-            val a = s.a
+
+            // 等動畫結束：連續兩張截圖幾乎一樣才動作（最多等 6 輪）
+            val sig = signature(s.small)
+            val ps = prevSig
+            prevSig = sig
+            if (ps == null || (sigDiff(ps, sig) > 4f && unstable < 6)) {
+                unstable++
+                s.small.recycle()
+                continue
+            }
+            unstable = 0
+
+            val a = Vision.analyze(s.small)
             val trayN = a.tray.size
 
-            // 盤面牌數變了 → 之前標記的鎖住可能已解開
             if (a.tiles.size != lastCount) black.clear()
             lastCount = a.tiles.size
-
-            // 上一輪點的牌沒被拿走、托盤也沒變 → 其實是鎖住的
             val lt = lastTap
             if (lt != null && trayN == lastTray && a.tiles.any { it.near(lt) }) {
                 black.add(lt)
-                Logger.log("  上一張沒反應，標記鎖住 (${lt.cx},${lt.cy})")
+                Logger.log("  上一張沒反應，標記鎖住 (${lt.l},${lt.t})")
             }
             lastTap = null
 
-            // 不在關卡畫面（過關、廣告、選單）：不亂點，每 2 秒存一張圖方便之後分析
+            // 不在關卡畫面（過關、輸了、廣告、選單）：不亂點，每 2 秒存一張圖
             if (a.tiles.isEmpty() && trayN == 0) {
-                if (idle % 6 == 0) {
+                if (idle % 4 == 0) {
                     step++
                     Logger.saveFrame(step, s.small)
                     Logger.log("#$step 非關卡畫面，等待中")
@@ -189,81 +254,32 @@ class BotService : AccessibilityService() {
             if (idle > 0) { idle = 0; black.clear(); setBtn("■") }
 
             step++
-            val free = a.tiles.filter { t -> t.free && black.none { it.near(t) } }
-            var pick: Tile? = null
-            var why = ""
-
-            // 1. 托盤裡的單張 → 點盤面上一樣的
-            for (slot in a.tray) {
-                val m = free.minByOrNull { Vision.dist(it.feat, slot.feat) } ?: continue
-                val d = Vision.dist(m.feat, slot.feat)
-                if (d < Vision.MATCH) { pick = m; why = "配托盤第${slot.index + 1}格 d=%.1f".format(d); break }
-            }
-            // 2. 盤面上兩張都能點 → 先點其中一張（托盤至少要留 2 格）
-            if (pick == null && trayN <= 2) {
-                var best = Float.MAX_VALUE
-                for (i in free.indices) for (j in i + 1 until free.size) {
-                    val d = Vision.dist(free[i].feat, free[j].feat)
-                    if (d < Vision.MATCH && d < best) { best = d; pick = free[i] }
-                }
-                if (pick != null) why = "成對 d=%.1f".format(best)
-            }
-            // 3. 沒有成對 → 放單張
-            if (pick == null && free.isNotEmpty() && trayN <= 2) {
-                val withTwin = free.firstOrNull { f ->
-                    a.tiles.any { o -> o !== f && Vision.dist(o.feat, f.feat) < Vision.MATCH }
-                }
-                if (withTwin != null) {
-                    pick = withTwin; why = "單張（另一半看得到）"
-                } else if (trayN <= 1) {
-                    fun score(f: Tile) = a.tiles.count { o -> o !== f && o.covered && overlaps(f, o) }
-                    val p = free.maxByOrNull { score(it) }!!
-                    pick = p; why = "單張（壓住 ${score(p)} 張）"
-                }
-            }
-
+            val plan = Planner.plan(a, black)
             Logger.saveFrame(step, s.small)
             Logger.log("  牌：" + a.tiles.joinToString(" ") { t ->
                 val st = when { t.covered -> "壓"; t.sideLocked -> "夾"; black.any { it.near(t) } -> "鎖"; else -> "可" }
                 "$st(${t.l},${t.t})"
-            } + (pick?.let { " 點(${it.l},${it.t})" } ?: ""))
-            Logger.log("#$step 牌=${a.tiles.size} 可點=${free.size} 托盤=$trayN unit=${a.unit} → ${if (pick == null) "無動作" else why}")
+            })
+            Logger.log("#$step 牌=${a.tiles.size} 托盤=$trayN unit=${a.unit} → ${plan.why}" +
+                (plan.tile?.let { " 點(${it.l},${it.t})" } ?: ""))
 
+            val pick = plan.tile
             if (pick == null) {
-                if (++stuck >= 5) { stop("找不到安全的步（托盤=$trayN）"); break }
+                if (++noMove >= 3) {
+                    if (restarts >= 20) { stop("已重開 20 次仍卡住"); break }
+                    restarts++
+                    restart(s.k)
+                    noMove = 0
+                    prevSig = null
+                }
                 continue
             }
-            stuck = 0
+            noMove = 0
             tap(pick.cx * s.k, pick.cy * s.k)
             lastTap = pick
             lastTray = trayN
-            Thread.sleep(900)
+            prevSig = null
+            Thread.sleep(500)
         }
-    }
-
-    private fun overlaps(a: Tile, b: Tile) =
-        a.l < b.r && b.l < a.r && a.t < b.b && b.t < a.b
-
-    private fun annotate(src: Bitmap, a: Analysis, black: List<Tile>, t1: Tile?): Bitmap {
-        val b = src.copy(Bitmap.Config.ARGB_8888, true)
-        val c = Canvas(b)
-        val p = Paint().apply { style = Paint.Style.STROKE; strokeWidth = 4f }
-        for (t in a.tiles) {
-            p.color = when {
-                t.covered -> Color.RED
-                t.sideLocked -> 0xFFFFA000.toInt()
-                black.any { it.near(t) } -> Color.BLUE
-                else -> Color.GREEN
-            }
-            c.drawRect(t.l.toFloat(), t.t.toFloat(), t.r.toFloat(), t.b.toFloat(), p)
-        }
-        p.color = Color.MAGENTA
-        for (s in a.tray) {
-            val x0 = 190f + 85f * s.index
-            c.drawRect(x0, 152f, x0 + 85f, 262f, p)
-        }
-        val f = Paint().apply { color = Color.YELLOW; style = Paint.Style.FILL }
-        t1?.let { c.drawCircle(it.cx.toFloat(), it.cy.toFloat(), 16f, f) }
-        return b
     }
 }
