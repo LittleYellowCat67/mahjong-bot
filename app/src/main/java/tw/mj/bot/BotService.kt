@@ -135,7 +135,7 @@ class BotService : AccessibilityService() {
         val full = capture() ?: return null
         val sc = Vision.W.toFloat() / full.width
         val small = Bitmap.createScaledBitmap(full, Vision.W, (full.height * sc).toInt(), true)
-        full.recycle()
+        if (small !== full) full.recycle()  // 同尺寸時 createScaledBitmap 會回傳同一個物件
         return Shot(Vision.analyze(small), small, 1f / sc)
     }
 
