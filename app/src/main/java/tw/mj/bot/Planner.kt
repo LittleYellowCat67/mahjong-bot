@@ -24,7 +24,10 @@ object Planner {
     private const val GUESS_MAX = 27f     // 部分比對：實測同種 21~25，不同種 34 以上
     private const val GUESS_MARGIN = 6f
 
-    private class LibEntry(val type: Int, val sym: Feat, val face: IntArray)
+    /** 同類牌保留多個乾淨樣本，避免單一截圖的陰影或裁切主導之後的比對。 */
+    private class LibEntry(val type: Int, val sym: Feat, val face: IntArray) {
+        val samples = arrayListOf(sym)
+    }
     private val lib = ArrayList<LibEntry>()
 
     val libSize: Int get() = lib.size
@@ -59,12 +62,19 @@ object Planner {
     private var pending = ArrayList<Tile>()
     private var pendingNext = ArrayList<Tile>()
 
+    private fun dist(e: LibEntry, f: Feat): Float = e.samples.minOf { Vision.dist(it, f) }
+
+    private fun remember(e: LibEntry, f: Feat) {
+        // 收集有限個互補樣本；非常接近的連續畫面不重複存，避免圖庫越跑越大。
+        if (e.samples.size < 8 && e.samples.all { Vision.dist(it, f) > 5f }) e.samples.add(f)
+    }
+
     /** 完整的牌 → 圖庫種類；沒見過的要連續兩次看到才新增，這一輪回傳 -1（不參與規劃）。 */
     private fun libType(t: Tile): Int {
         val f = t.feat ?: return -1
         var best = -1; var bd = Float.MAX_VALUE
-        for (e in lib) { val d = Vision.dist(e.sym, f); if (d < bd) { bd = d; best = e.type } }
-        if (bd < Vision.MATCH) return best
+        for (e in lib) { val d = dist(e, f); if (d < bd) { bd = d; best = e.type } }
+        if (bd < Vision.MATCH) { remember(lib[best], f); return best }
         pendingNext.add(t)
         val seen = pending.any { it.near(t) && Vision.dist(it.feat, f) < Vision.MATCH / 2 }
         if (!seen) return -1
@@ -116,7 +126,7 @@ object Planner {
         val trayLog = StringBuilder()
         for ((k, s) in a.tray.withIndex()) {
             var t = -1; var bd = Float.MAX_VALUE
-            for (e in lib) { val d = Vision.dist(e.sym, s.feat); if (d < bd) { bd = d; t = e.type } }
+            for (e in lib) { val d = dist(e, s.feat); if (d < bd) { bd = d; t = e.type } }
             trayLog.append(" 第${s.index + 1}格→#$t/%.0f".format(bd))
             if (bd >= Vision.MATCH) {
                 val prev = (0 until k).firstOrNull { Vision.dist(a.tray[it].feat, s.feat) < Vision.MATCH }

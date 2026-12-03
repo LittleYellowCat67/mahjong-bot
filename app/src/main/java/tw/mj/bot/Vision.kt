@@ -35,14 +35,28 @@ class Analysis(val w: Int, val h: Int, val unit: Float, val tiles: List<Tile>, v
 
 object Vision {
     const val W = 720
-    // 實測：同一種牌 0~16，不同種牌 61 以上（盤面對盤面、托盤對盤面都是）
-    const val MATCH = 30f
+    // 同一牌在不同位置會有 1~2 格裁切偏移、陰影與縮放差異；舊門檻 30 會把
+    // 同一張花牌／字牌拆成新種類。不同圖案仍遠高於此值，因此提高合併門檻。
+    const val MATCH = 42f
 
     fun dist(a: Feat?, b: Feat?): Float {
         if (a == null || b == null) return Float.MAX_VALUE
-        var s = 0L
-        for (i in a.v.indices) s += abs(a.v[i] - b.v[i])
-        return s.toFloat() / a.v.size + 60f * abs(ln(a.asp / b.asp))
+        if (a.v.size != 16 * 16 * 3 || b.v.size != 16 * 16 * 3) return Float.MAX_VALUE
+        // 圖案外框裁切不是每幀都落在同一個 16×16 cell。比較前在 ±1 cell 對齊，
+        // 並捨棄最外圈，避免一條邊框就把相同牌判成不同種類。
+        var best = Float.MAX_VALUE
+        for (dy in -1..1) for (dx in -1..1) {
+            var s = 0L; var n = 0
+            for (y in 1 until 15) for (x in 1 until 15) {
+                val bx = x + dx; val by = y + dy
+                if (bx !in 1 until 15 || by !in 1 until 15) continue
+                val oa = (y * 16 + x) * 3; val ob = (by * 16 + bx) * 3
+                s += abs(a.v[oa] - b.v[ob]) + abs(a.v[oa + 1] - b.v[ob + 1]) + abs(a.v[oa + 2] - b.v[ob + 2])
+                n += 3
+            }
+            if (n > 0) best = min(best, s.toFloat() / n)
+        }
+        return best + 45f * abs(ln(a.asp / b.asp))
     }
 
     private fun isCream(c: Int): Boolean {

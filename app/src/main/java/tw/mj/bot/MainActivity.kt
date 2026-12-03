@@ -20,6 +20,10 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         Logger.init(this)
         val p = getSharedPreferences("cfg", 0)
+        // v1.3：本版以辨識品質與完整實機紀錄優先，升級後恢復錄影。
+        if (!p.getBoolean("performanceDefaultsV13", false)) {
+            p.edit().putBoolean("record", true).putBoolean("performanceDefaultsV13", true).apply()
+        }
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL

@@ -80,7 +80,7 @@ class CaptureService : Service() {
     @Volatile var recorder: Recorder? = null
 
     /**
-     * Frame pump: runs on the capture thread for every new screen frame (rate-limited to ~25 fps).
+     * Frame pump: keep a recent full-screen copy for quick, repeatable board analysis.
      * Keeps the latest frame in a bitmap for the bot, and feeds the recorder while it is active.
      */
     private fun onFrame(r: ImageReader) {
