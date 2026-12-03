@@ -2,6 +2,7 @@ package tw.mj.bot
 
 import android.graphics.Bitmap
 import kotlin.math.abs
+import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.min
 
@@ -9,7 +10,7 @@ import kotlin.math.min
 class Tile(
     val l: Int, val t: Int, val r: Int, val b: Int,
     val covered: Boolean, val leftN: Boolean, val rightN: Boolean,
-    val feat: IntArray
+    val feat: Feat?
 ) {
     val cx: Int get() = (l + r) / 2
     val cy: Int get() = (t + b) / 2
@@ -18,19 +19,23 @@ class Tile(
     fun near(o: Tile) = abs(l - o.l) < 10 && abs(t - o.t) < 10
 }
 
-class TraySlot(val index: Int, val feat: IntArray)
+class TraySlot(val index: Int, val feat: Feat)
+
+/** 牌面圖案特徵：只取圖案本身的外框（不受牌面裁切位置、大小影響），縮成 16x16，加上長寬比。 */
+class Feat(val v: IntArray, val asp: Float)
 
 class Analysis(val w: Int, val h: Int, val unit: Float, val tiles: List<Tile>, val tray: List<TraySlot>)
 
 object Vision {
     const val W = 720
-    const val MATCH = 15f       // 盤面牌對盤面牌
-    const val MATCH_TRAY = 24f  // 托盤（尺寸不同，誤差較大）
+    // 實測：同一種牌 0~16，不同種牌 61 以上（盤面對盤面、托盤對盤面都是）
+    const val MATCH = 30f
 
-    fun dist(a: IntArray, b: IntArray): Float {
+    fun dist(a: Feat?, b: Feat?): Float {
+        if (a == null || b == null) return Float.MAX_VALUE
         var s = 0L
-        for (i in a.indices) s += abs(a[i] - b[i])
-        return s.toFloat() / a.size
+        for (i in a.v.indices) s += abs(a.v[i] - b.v[i])
+        return s.toFloat() / a.v.size + 60f * abs(ln(a.asp / b.asp))
     }
 
     private fun isCream(c: Int): Boolean {
@@ -156,10 +161,7 @@ object Vision {
             val ln = frac(left - (0.3f * unit).toInt(), left - 3) > 0.6f
             val rnb = frac(right + (0.05f * unit).toInt(), right + (0.35f * unit).toInt()) > 0.6f
 
-            val fw = right - left; val fh = bot - top
-            val feat = feature(px, w,
-                left + (0.12f * fw).toInt(), top + (0.12f * fh).toInt(),
-                right - (0.12f * fw).toInt(), bot - (0.12f * fh).toInt())
+            val feat = symFeature(px, w, left, top, right, bot)
             tiles.add(Tile(left, top, right, bot, cov, ln, rnb, feat))
         }
 
@@ -169,46 +171,69 @@ object Vision {
     /** 托盤：4 格，位於 x 190~530、y 152~262（寬 720 座標）。 */
     private fun readTray(px: IntArray, w: Int, h: Int): List<TraySlot> {
         val out = ArrayList<TraySlot>()
+        if (h < 262) return out
         for (k in 0 until 4) {
-            val x0 = 190 + 85 * k; val x1 = x0 + 85
-            val y0 = 152; val y1 = min(262, h)
-            val sw = x1 - x0; val sh = y1 - y0
-            val rowFrac = FloatArray(sh); val colFrac = FloatArray(sw)
-            var total = 0
-            for (y in 0 until sh) for (x in 0 until sw) {
-                if (isCream(px[(y0 + y) * w + x0 + x])) {
-                    total++; rowFrac[y] += 1f / sw; colFrac[x] += 1f / sh
-                }
-            }
-            if (total < 0.3f * sw * sh) continue
-            val ys = rowFrac.indices.filter { rowFrac[it] > 0.3f }
-            val xs = colFrac.indices.filter { colFrac[it] > 0.3f }
-            if (ys.size < 10 || xs.size < 10) continue
-            val fy0 = ys.first(); val fy1 = ys.last(); val fx0 = xs.first(); val fx1 = xs.last()
-            val fh = fy1 - fy0; val fw = fx1 - fx0
-            val feat = feature(px, w,
-                x0 + fx0 + (0.12f * fw).toInt(), y0 + fy0 + (0.12f * fh).toInt(),
-                x0 + fx1 - (0.12f * fw).toInt(), y0 + fy1 - (0.12f * fh).toInt())
-            out.add(TraySlot(k, feat))
+            val x0 = 190 + 85 * k
+            val f = symFeature(px, w, x0, 152, x0 + 85, 262) ?: continue
+            out.add(TraySlot(k, f))
         }
         return out
     }
 
-    /** 把區域平均縮成 16x20 的 RGB 特徵。 */
+    private fun isInk(c: Int): Boolean {
+        val r = (c shr 16) and 255; val g = (c shr 8) and 255; val b = c and 255
+        val mx = max(r, max(g, b)); val mn = min(r, min(g, b))
+        return !(mn > 170 && mx - mn < 45)
+    }
+
+    /** 在區域內找牌面（米白色範圍），再找圖案的外框，裁出圖案縮成 16x16。 */
+    private fun symFeature(px: IntArray, w: Int, x0: Int, y0: Int, x1: Int, y1: Int): Feat? {
+        val rw = x1 - x0; val rh = y1 - y0
+        if (rw < 20 || rh < 20) return null
+        val rowC = IntArray(rh); val colC = IntArray(rw)
+        var total = 0
+        for (y in 0 until rh) for (x in 0 until rw) {
+            if (isCream(px[(y0 + y) * w + x0 + x])) { rowC[y]++; colC[x]++; total++ }
+        }
+        if (total < 0.3f * rw * rh) return null
+        val ys = rowC.indices.filter { rowC[it] > 0.3f * rw }
+        val xs = colC.indices.filter { colC[it] > 0.3f * rh }
+        if (ys.size < 10 || xs.size < 10) return null
+        val fy0 = ys.first(); val fy1 = ys.last(); val fx0 = xs.first(); val fx1 = xs.last()
+        val fh = fy1 - fy0; val fw = fx1 - fx0
+        val ix0 = x0 + fx0 + (0.06f * fw).toInt(); val ix1 = x0 + fx1 - (0.06f * fw).toInt()
+        val iy0 = y0 + fy0 + (0.06f * fh).toInt(); val iy1 = y0 + fy1 - (0.06f * fh).toInt()
+        val iw = ix1 - ix0; val ih = iy1 - iy0
+        if (iw < 10 || ih < 10) return null
+
+        val inkRow = IntArray(ih); val inkCol = IntArray(iw)
+        for (y in 0 until ih) for (x in 0 until iw) {
+            if (isInk(px[(iy0 + y) * w + ix0 + x])) { inkRow[y]++; inkCol[x]++ }
+        }
+        val ry = inkRow.indices.filter { inkRow[it] > 0.03f * iw }
+        val rx = inkCol.indices.filter { inkCol[it] > 0.03f * ih }
+        if (ry.size < 3 || rx.size < 3) return null
+        val sx0 = ix0 + rx.first(); val sx1 = ix0 + rx.last() + 1
+        val sy0 = iy0 + ry.first(); val sy1 = iy0 + ry.last() + 1
+        val v = feature(px, w, sx0, sy0, sx1, sy1)
+        return Feat(v, (sx1 - sx0).toFloat() / (sy1 - sy0))
+    }
+
+    /** 區域平均縮成 16x16 RGB。 */
     private fun feature(px: IntArray, w: Int, x0: Int, y0: Int, x1: Int, y1: Int): IntArray {
-        val gw = 16; val gh = 20
-        val f = IntArray(gw * gh * 3)
+        val g = 16
+        val f = IntArray(g * g * 3)
         val bw = max(1, x1 - x0); val bh = max(1, y1 - y0)
-        for (gy in 0 until gh) for (gx in 0 until gw) {
-            val sx0 = x0 + gx * bw / gw; val sx1 = max(sx0 + 1, x0 + (gx + 1) * bw / gw)
-            val sy0 = y0 + gy * bh / gh; val sy1 = max(sy0 + 1, y0 + (gy + 1) * bh / gh)
-            var r = 0; var g = 0; var b = 0; var n = 0
+        for (gy in 0 until g) for (gx in 0 until g) {
+            val sx0 = x0 + gx * bw / g; val sx1 = max(sx0 + 1, x0 + (gx + 1) * bw / g)
+            val sy0 = y0 + gy * bh / g; val sy1 = max(sy0 + 1, y0 + (gy + 1) * bh / g)
+            var r = 0; var gg = 0; var b = 0; var n = 0
             for (y in sy0 until sy1) for (x in sx0 until sx1) {
                 val c = px[y * w + x]
-                r += (c shr 16) and 255; g += (c shr 8) and 255; b += c and 255; n++
+                r += (c shr 16) and 255; gg += (c shr 8) and 255; b += c and 255; n++
             }
-            val o = (gy * gw + gx) * 3
-            f[o] = r / n; f[o + 1] = g / n; f[o + 2] = b / n
+            val o = (gy * g + gx) * 3
+            f[o] = r / n; f[o + 1] = gg / n; f[o + 2] = b / n
         }
         return f
     }

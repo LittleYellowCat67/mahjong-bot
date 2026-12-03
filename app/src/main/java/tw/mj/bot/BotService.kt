@@ -179,11 +179,10 @@ class BotService : AccessibilityService() {
             if (a.tiles.isEmpty() && trayN == 0) {
                 if (idle % 6 == 0) {
                     step++
-                    Logger.saveFrame(step, annotate(s.small, a, black, null))
+                    Logger.saveFrame(step, s.small)
                     Logger.log("#$step 非關卡畫面，等待中")
-                }
+                } else s.small.recycle()
                 idle++
-                s.small.recycle()
                 setBtn("■ 等待")
                 continue
             }
@@ -198,7 +197,7 @@ class BotService : AccessibilityService() {
             for (slot in a.tray) {
                 val m = free.minByOrNull { Vision.dist(it.feat, slot.feat) } ?: continue
                 val d = Vision.dist(m.feat, slot.feat)
-                if (d < Vision.MATCH_TRAY) { pick = m; why = "配托盤第${slot.index + 1}格 d=%.1f".format(d); break }
+                if (d < Vision.MATCH) { pick = m; why = "配托盤第${slot.index + 1}格 d=%.1f".format(d); break }
             }
             // 2. 盤面上兩張都能點 → 先點其中一張（托盤至少要留 2 格）
             if (pick == null && trayN <= 2) {
@@ -223,8 +222,11 @@ class BotService : AccessibilityService() {
                 }
             }
 
-            Logger.saveFrame(step, annotate(s.small, a, black, pick))
-            s.small.recycle()
+            Logger.saveFrame(step, s.small)
+            Logger.log("  牌：" + a.tiles.joinToString(" ") { t ->
+                val st = when { t.covered -> "壓"; t.sideLocked -> "夾"; black.any { it.near(t) } -> "鎖"; else -> "可" }
+                "$st(${t.l},${t.t})"
+            } + (pick?.let { " 點(${it.l},${it.t})" } ?: ""))
             Logger.log("#$step 牌=${a.tiles.size} 可點=${free.size} 托盤=$trayN unit=${a.unit} → ${if (pick == null) "無動作" else why}")
 
             if (pick == null) {
