@@ -21,8 +21,10 @@ object Planner {
     private const val SLOTS = 4
     private const val DEPTH = 8
     private const val NODE_CAP = 350_000
-    private const val GUESS_MAX = 27f     // 部分比對：實測同種 21~25，不同種 34 以上
-    private const val GUESS_MARGIN = 6f
+    // 被遮住的牌只供前瞻搜尋使用；猜錯的代價遠高於少看幾步，因此比完整牌更嚴格。
+    private const val GUESS_MAX = 19f
+    private const val GUESS_MARGIN = 8f
+    private const val NEW_CONFIRM = 12f
 
     /** 同類牌保留多個乾淨樣本，避免單一截圖的陰影或裁切主導之後的比對。 */
     private class LibEntry(val type: Int, val sym: Feat, val face: IntArray) {
@@ -32,7 +34,11 @@ object Planner {
 
     val libSize: Int get() = lib.size
 
-    fun resetLibrary() = synchronized(lib) { lib.clear() }
+    fun resetLibrary() = synchronized(lib) {
+        lib.clear()
+        pending.clear()
+        pendingNext.clear()
+    }
 
     /** 圖庫縮圖表（匯出 log 時一起存，方便核對種類有沒有分錯）。 */
     fun libSheet(): Bitmap? = synchronized(lib) {
@@ -64,6 +70,35 @@ object Planner {
 
     private fun dist(e: LibEntry, f: Feat): Float = e.samples.minOf { Vision.dist(it, f) }
 
+    private data class Nearest(val type: Int, val distance: Float, val runnerUp: Float)
+
+    /**
+     * 最近類別不足以代表「同一張牌」：三筒和五筒都可能以同一個類別為最近。
+     * 除了絕對距離，也要求和第二名有足夠差距；否則回傳 null，讓規劃器保守停下。
+     */
+    private fun uniqueMatch(f: Feat): Nearest? {
+        var best = Float.MAX_VALUE; var type = -1; var second = Float.MAX_VALUE
+        for (e in lib) {
+            val d = dist(e, f)
+            if (d < best) { second = best; best = d; type = e.type }
+            else if (d < second) second = d
+        }
+        if (type < 0 || best >= Vision.MATCH) return null
+        if (second < Float.MAX_VALUE && second - best < Vision.MATCH_MARGIN) return null
+        return Nearest(type, best, second)
+    }
+
+    /** 只用於 log，保留最接近的候選，即使它還不夠可信。 */
+    private fun nearest(f: Feat): Nearest {
+        var best = Float.MAX_VALUE; var type = -1; var second = Float.MAX_VALUE
+        for (e in lib) {
+            val d = dist(e, f)
+            if (d < best) { second = best; best = d; type = e.type }
+            else if (d < second) second = d
+        }
+        return Nearest(type, best, second)
+    }
+
     private fun remember(e: LibEntry, f: Feat) {
         // 收集有限個互補樣本；非常接近的連續畫面不重複存，避免圖庫越跑越大。
         if (e.samples.size < 8 && e.samples.all { Vision.dist(it, f) > 5f }) e.samples.add(f)
@@ -72,11 +107,15 @@ object Planner {
     /** 完整的牌 → 圖庫種類；沒見過的要連續兩次看到才新增，這一輪回傳 -1（不參與規劃）。 */
     private fun libType(t: Tile): Int {
         val f = t.feat ?: return -1
-        var best = -1; var bd = Float.MAX_VALUE
-        for (e in lib) { val d = dist(e, f); if (d < bd) { bd = d; best = e.type } }
-        if (bd < Vision.MATCH) { remember(lib[best], f); return best }
+        val hit = uniqueMatch(f)
+        if (hit != null) {
+            lib.firstOrNull { it.type == hit.type }?.let { remember(it, f) }
+            return hit.type
+        }
         pendingNext.add(t)
-        val seen = pending.any { it.near(t) && Vision.dist(it.feat, f) < Vision.MATCH / 2 }
+        // 同一畫面連續兩輪都看見的未知圖案，才建立新類別。這避免消除特效、
+        // 被遮住的半張牌或陰影被永久寫進圖庫。
+        val seen = pending.any { it.near(t) && Vision.dist(it.feat, f) < NEW_CONFIRM }
         if (!seen) return -1
         val id = lib.size
         lib.add(LibEntry(id, f, t.face))
@@ -125,13 +164,17 @@ object Planner {
         val trayVision = ArrayList<Int>()
         val trayLog = StringBuilder()
         for ((k, s) in a.tray.withIndex()) {
-            var t = -1; var bd = Float.MAX_VALUE
-            for (e in lib) { val d = dist(e, s.feat); if (d < bd) { bd = d; t = e.type } }
-            trayLog.append(" 第${s.index + 1}格→#$t/%.0f".format(bd))
-            if (bd >= Vision.MATCH) {
-                val prev = (0 until k).firstOrNull { Vision.dist(a.tray[it].feat, s.feat) < Vision.MATCH }
-                t = if (prev != null) trayVision[prev] else 1000 + k
+            val close = nearest(s.feat)
+            val hit = uniqueMatch(s.feat)
+            val t = hit?.type ?: 1000 + k
+            if (hit != null) {
+                trayLog.append(" 第${s.index + 1}格→#${hit.type}/%.1f".format(hit.distance))
+            } else {
+                val cand = if (close.type >= 0) "#${close.type}/%.1f".format(close.distance) else "無樣本"
+                trayLog.append(" 第${s.index + 1}格→?($cand)")
             }
+            // 不確定的托盤牌一律視為不同種類。舊版會把兩張「看起來有點像」
+            // 的小圖示當成同類，接著誤以為下一張可以配對。
             trayVision.add(t)
         }
         val useModel = trayModel != null && trayModel.size == a.tray.size
@@ -173,8 +216,10 @@ object Planner {
         }
 
         fun eval(tr: List<Int>, pairs: Int, rev: Int): Float {
-            var v = pairs * 10f - tr.size * 3f + rev * 0.5f
-            if (tr.size >= SLOTS - 1) v -= 6f
+            // 消掉一對的價值要遠大於「可能解鎖一張牌」。否則 DFS 容易為了
+            // 短期解鎖去累積沒有後續的單牌。
+            var v = pairs * 28f - tr.size * 8f + rev * 1.5f
+            if (tr.size >= SLOTS - 1) v -= 16f
             return v
         }
 
@@ -206,6 +251,8 @@ object Planner {
         // 盤面上現在就能拿的同類牌是零風險配對：第一張進托盤後，第二張可立刻
         // 消除。舊 DFS 會把它和未知單牌評成接近分數，導致托盤累積無關的三種類。
         val freeSame = IntArray(n)
+        val knownCount = HashMap<Int, Int>()
+        for (i in 0 until n) if (type[i] >= 0) knownCount[type[i]] = (knownCount[type[i]] ?: 0) + 1
         for (i in 0 until n) if (type[i] >= 0 && isFree(i, 0L)) {
             for (j in 0 until n) if (i != j && type[j] == type[i] && isFree(j, 0L)) freeSame[i]++
         }
@@ -220,9 +267,16 @@ object Planner {
                 if (tray.size >= SLOTS - 1) continue
                 v = dfs(bit(i), tray + type[i], DEPTH - 1, 0, reveal[i])
             }
-            // 托盤空時，優先啟動已確認的盤面配對；有托盤牌時仍由配托盤優先。
-            val pairBonus = if (tray.isEmpty() && freeSame[i] > 0) 100f else 0f
-            val scored = v + pairBonus
+            // 先消托盤、再啟動盤面上「現在就確定可配」的一對。這些加分只會
+            // 給 uniqueMatch 通過的牌，不會因為模糊辨識而硬湊配對。
+            val pairBonus = when {
+                idx >= 0 -> 10_000f
+                tray.isEmpty() && freeSame[i] > 0 -> 1_000f
+                else -> 0f
+            }
+            // 沒有同類線索的單牌只有在它能帶來更好的 DFS 解鎖時才會勝出。
+            val orphanPenalty = if (idx < 0 && (knownCount[type[i]] ?: 0) <= 1) 6f else 0f
+            val scored = v + pairBonus - orphanPenalty
             cands.add(Triple(i, scored, idx >= 0))
             if (scored > bestV) { bestV = scored; bestI = i; bestMatch = idx >= 0 }
         }

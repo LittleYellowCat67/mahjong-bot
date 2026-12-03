@@ -276,8 +276,10 @@ class BotService : AccessibilityService() {
         Logger.log("=== OUT OF SPACE：按 Restart（不按 Revive）")
         pauseRecordingFrom(lastGameNs)
         finishRecording(false, "lost")
-        // 720 寬基準：Restart 的安全中心；綠色 Revive 位於上方約 y=930。
-        if (!tap(360f * k, 1090f * k)) Logger.log("Out of space：Restart 手勢未送達，下一輪重試")
+        // 720 寬基準。實機彈窗的 Restart 黃色按鈕約落在 y=965..1075，中心是
+        // (360,1020)；舊座標 y=1090 已落在按鈕下方，因此看似偵測到彈窗卻無法重開。
+        // 綠色 Revive 中心約 y=870，這個位置有足夠安全距離。
+        if (!tap(360f * k, 1020f * k)) Logger.log("Out of space：Restart 手勢未送達，下一輪重試")
         Thread.sleep(3000)
     }
 
@@ -377,14 +379,24 @@ class BotService : AccessibilityService() {
                     black.add(lt)
                     Logger.log("  結果：上一張沒反應，標記鎖住 (${lt.l},${lt.t})")
                 } else {
-                    // 更新托盤記錄
+                    // 更新托盤記錄。只有牌種是已確認的圖庫類別時，才預測托盤會
+                    // 增加或消掉；未知取樣牌不拿來污染托盤模型。
                     val m = trayModel
+                    val before = m?.toList()
+                    var predictedPair = false
                     if (m != null && lastType >= 0) {
                         val idx = m.indexOf(lastType)
-                        if (idx >= 0) { m.removeAt(idx); pairs++ } else m.add(lastType)
+                        if (idx >= 0) { m.removeAt(idx); pairs++; predictedPair = true } else m.add(lastType)
                     }
                     if (m != null && m.size != trayN) {
-                        Logger.log("  結果：托盤記錄 ${m} 和畫面 $trayN 張不一致，改用畫面判讀")
+                        if (predictedPair) pairs--
+                        Logger.log("  結果：托盤預測 ${before} → ${m}，畫面卻是 $trayN 張；類別不可信，改用畫面判讀")
+                        // 已確認牌卻讓托盤數量和預測不同，代表視覺類別很可能把
+                        // 不同圖案合併了。清空本局圖庫，比帶著錯誤 #0 繼續塞牌安全。
+                        if (lastType >= 0) {
+                            Planner.resetLibrary()
+                            Logger.log("  圖庫驗證失敗：已清空，重新以兩幀確認學習")
+                        }
                         trayModel = null
                     } else Logger.log("  結果：成功，托盤=${trayModel ?: "?"}，已消 $pairs 對")
                 }

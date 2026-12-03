@@ -35,34 +35,69 @@ class Analysis(val w: Int, val h: Int, val unit: Float, val tiles: List<Tile>, v
 
 object Vision {
     const val W = 720
-    // 同一牌在不同位置會有 1~2 格裁切偏移、陰影與縮放差異；舊門檻 30 會把
-    // 同一張花牌／字牌拆成新種類。不同圖案仍遠高於此值，因此提高合併門檻。
-    const val MATCH = 50f
+    /*
+     * 牌種合併必須偏保守：把不同牌誤併在一起，會讓規劃器以為能配對，直接
+     * 把托盤塞滿；反過來，把牌暫時當成未知只會少走一步。因此此門檻只接受
+     * 「圖案指紋很接近」的結果，並由 Planner 再檢查第一、二名的差距。
+     */
+    const val MATCH = 18f
+    const val MATCH_MARGIN = 4.5f
+
+    /** 縮圖 cell 是否仍是牌面的淺色背景，而不是牌面圖案。 */
+    private fun paper(r: Int, g: Int, b: Int): Boolean {
+        val mx = max(r, max(g, b)); val mn = min(r, min(g, b))
+        // 牌面有米白、灰白和 JPEG 陰影；它們都不該變成圖案的一部分。
+        return mn > 150 && mx - mn < 100
+    }
+
+    /** 粗略色類別讓黑、紅、綠等明顯不同的圖案不會只因輪廓相近而合併。 */
+    private fun inkKind(r: Int, g: Int, b: Int): Int = when {
+        paper(r, g, b) -> 0
+        max(r, max(g, b)) < 145 && max(r, max(g, b)) - min(r, min(g, b)) < 85 -> 1 // 黑／深灰
+        r > g + 30 && r > b + 30 -> 2                                                   // 紅
+        g > r + 18 && g > b + 12 -> 3                                                   // 綠
+        b > r + 22 && b > g + 12 -> 4                                                   // 藍
+        else -> 5
+    }
 
     fun dist(a: Feat?, b: Feat?): Float {
         if (a == null || b == null) return Float.MAX_VALUE
         if (a.v.size != 16 * 16 * 3 || b.v.size != 16 * 16 * 3) return Float.MAX_VALUE
         // 圖案外框裁切不是每幀都落在同一個 16×16 cell。比較前在 ±1 cell 對齊，
-        // 並捨棄最外圈，避免一條邊框就把相同牌判成不同種類。
+        // 並捨棄最外圈。舊版把大面積的白底也拿來平均，三筒、五筒等不同圖案
+        // 會被白底稀釋成同一種類；這裡只比較圖案前景，缺筆或多筆要付明確代價。
         var best = Float.MAX_VALUE
         for (dy in -1..1) for (dx in -1..1) {
-            var s = 0L; var n = 0
+            var s = 0f; var union = 0; var overlap = 0; var inkA = 0; var inkB = 0
             for (y in 1 until 15) for (x in 1 until 15) {
                 val bx = x + dx; val by = y + dy
                 if (bx !in 1 until 15 || by !in 1 until 15) continue
                 val oa = (y * 16 + x) * 3; val ob = (by * 16 + bx) * 3
                 val ar = a.v[oa]; val ag = a.v[oa + 1]; val ab = a.v[oa + 2]
                 val br = b.v[ob]; val bg = b.v[ob + 1]; val bb = b.v[ob + 2]
+                val ka = inkKind(ar, ag, ab); val kb = inkKind(br, bg, bb)
+                if (ka != 0) inkA++
+                if (kb != 0) inkB++
+                if (ka == 0 && kb == 0) continue
+                union++
+                if (ka == 0 || kb == 0) {
+                    // 一邊有筆畫、另一邊沒有，是圖案不同最可靠的訊號。
+                    s += 62f
+                    continue
+                }
+                overlap++
                 // 不直接比 RGB 亮度（同一張牌的陰影會改變它），而是以色相差
-                // 為主、亮度為輕微輔助。紅／綠／藍／黑的圖案仍能清楚分開。
+                // 為主、亮度為輕微輔助；不同色類另加固定懲罰。
                 val hue = abs((ar - ag) - (br - bg)) + abs((ag - ab) - (bg - bb))
                 val light = abs((ar + ag + ab) - (br + bg + bb)) / 12
-                s += hue + light
-                n++
+                s += min(70, hue + light).toFloat() + if (ka == kb) 0f else 26f
             }
-            if (n > 0) best = min(best, s.toFloat() / (n * 2.25f))
+            if (union < 8) continue
+            val shapeMiss = 28f * (1f - overlap.toFloat() / union)
+            val densityMiss = 18f * abs(inkA - inkB).toFloat() / max(1, max(inkA, inkB))
+            best = min(best, s / union + shapeMiss + densityMiss)
         }
-        return best + 45f * abs(ln(a.asp / b.asp))
+        return best + 18f * abs(ln(a.asp / b.asp))
     }
 
     private fun isCream(c: Int): Boolean {
@@ -252,7 +287,9 @@ object Vision {
     private fun isInk(c: Int): Boolean {
         val r = (c shr 16) and 255; val g = (c shr 8) and 255; val b = c and 255
         val mx = max(r, max(g, b)); val mn = min(r, min(g, b))
-        return !(mn > 170 && mx - mn < 45)
+        // 背景、內陰影與淺灰高光都不是牌面符號。若把它們算進去，外框會主導
+        // 裁切結果，所有牌的特徵都會變得很像。
+        return !(mn > 150 && mx - mn < 100)
     }
 
     /** 在區域內找牌面（米白色範圍），再找圖案的外框，裁出圖案縮成 16x16。 */
@@ -270,8 +307,9 @@ object Vision {
         if (ys.size < 10 || xs.size < 10) return null
         val fy0 = ys.first(); val fy1 = ys.last(); val fx0 = xs.first(); val fx1 = xs.last()
         val fh = fy1 - fy0; val fw = fx1 - fx0
-        val ix0 = x0 + fx0 + (0.06f * fw).toInt(); val ix1 = x0 + fx1 - (0.06f * fw).toInt()
-        val iy0 = y0 + fy0 + (0.06f * fh).toInt(); val iy1 = y0 + fy1 - (0.06f * fh).toInt()
+        // 排除白牌外框與紅色側邊陰影；符號即使偏邊也仍保留九成左右的內部。
+        val ix0 = x0 + fx0 + (0.10f * fw).toInt(); val ix1 = x0 + fx1 - (0.10f * fw).toInt()
+        val iy0 = y0 + fy0 + (0.10f * fh).toInt(); val iy1 = y0 + fy1 - (0.10f * fh).toInt()
         val iw = ix1 - ix0; val ih = iy1 - iy0
         if (iw < 10 || ih < 10) return null
 
