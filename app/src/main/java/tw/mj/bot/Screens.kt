@@ -1,0 +1,103 @@
+package tw.mj.bot
+
+/**
+ * 非盤面畫面的按鈕偵測（純 Kotlin，可在 JVM 測試）。座標一律以寬 720 的分析畫面為準。
+ *
+ * 依據：測試者 2026-12-04 的截圖（Out of space 彈窗、Brilliant! 結果畫面、Daily Victories、首頁）
+ * 與 log 中存下的彈窗畫面。顏色取樣（720×1600）：
+ * - 綠色主按鈕（Revive、結果畫面的「Level N」、OK）：RGB 約 (46–88, 129–168, 41–60)
+ * - Restart：棕褐色 (222–242, 166–187, 109–121)；彈窗底色 (254, 230, 194) 不算
+ * - 首頁「Level N」：橘紅漸層 (181, 66, 5) → (248, 139, 22)
+ * - Revive 右上角的「Free」標籤：紅色 (189–203, 45–54, 16–37)
+ *
+ * v2.0 的 Out of space 處理一律點 (360, 1090)，但 Restart 實際範圍是 y≈957–1075，
+ * 1090 落在按鈕下方的彈窗底色上 → 沒有反應（測試者回報「revive 沒有按下來」時 bot 正卡在這裡）。
+ * v2.1 改成依顏色找出按鈕實際位置再點中心。
+ */
+object Screens {
+    class Button(val x0: Int, val y0: Int, val x1: Int, val y1: Int) {
+        val cx: Int get() = (x0 + x1) / 2
+        val cy: Int get() = (y0 + y1) / 2
+        val w: Int get() = x1 - x0
+        val h: Int get() = y1 - y0
+        override fun toString() = "($x0,$y0)-($x1,$y1)"
+    }
+
+    class OutOfSpace(val revive: Button, val restart: Button, val free: Boolean, val freePx: Int)
+
+    enum class Kind { GREEN, ORANGE }
+    class Primary(val kind: Kind, val b: Button)
+
+    fun green(c: Int): Boolean { val r = (c shr 16) and 255; val g = (c shr 8) and 255; val b = c and 255; return g >= 110 && g - r >= 45 && g - b >= 60 }
+    fun tan(c: Int): Boolean { val r = (c shr 16) and 255; val g = (c shr 8) and 255; val b = c and 255; return r >= 210 && g in 150..200 && b in 95..140 && r - b >= 90 }
+    fun orange(c: Int): Boolean { val r = (c shr 16) and 255; val g = (c shr 8) and 255; val b = c and 255; return r >= 150 && g >= 50 && r - g >= 70 && b <= 60 && r - b >= 140 }
+    fun red(c: Int): Boolean { val r = (c shr 16) and 255; val g = (c shr 8) and 255; val b = c and 255; return r >= 160 && g <= 80 && b <= 70 && r - g >= 100 }
+
+    /**
+     * 找出寬的實心按鈕：逐列計算符合顏色的像素（每 2 px 取樣），一列「像按鈕」= 數量 ≥ minW 的 55%
+     * 且最左到最右 ≥ minW（按鈕上的白字會讓數量變少，但跨度不變）。連續的列（容許 6 列中斷）組成一個按鈕。
+     */
+    fun findButtons(img: Img, pred: (Int) -> Boolean, yFrom: Int, yTo: Int, minW: Int = 300, minH: Int = 60): List<Button> {
+        val out = ArrayList<Button>()
+        var y0 = -1; var lastOk = -1
+        val xs0 = ArrayList<Int>(); val xs1 = ArrayList<Int>()
+        fun close() {
+            if (y0 >= 0 && lastOk - y0 + 1 >= minH && xs0.isNotEmpty()) {
+                xs0.sort(); xs1.sort()
+                out.add(Button(xs0[xs0.size / 2], y0, xs1[xs1.size / 2], lastOk))
+            }
+            y0 = -1; xs0.clear(); xs1.clear()
+        }
+        val yEnd = minOf(yTo, img.h - 1)
+        for (y in maxOf(0, yFrom)..yEnd) {
+            var cnt = 0; var first = -1; var last = -1
+            var x = 0
+            val row = y * img.w
+            while (x < img.w) {
+                if (pred(img.px[row + x])) { cnt += 2; if (first < 0) first = x; last = x }
+                x += 2
+            }
+            val ok = cnt >= minW * 0.55f && last - first >= minW
+            if (ok) {
+                if (y0 < 0) y0 = y
+                lastOk = y
+                xs0.add(first); xs1.add(last)
+            } else if (y0 >= 0 && y - lastOk > 6) close()
+        }
+        close()
+        return out
+    }
+
+    /** Out of space 彈窗：綠色 Revive 正下方緊接著棕褐色 Restart（兩者同寬、置中）。 */
+    fun outOfSpace(img: Img): OutOfSpace? {
+        val greens = findButtons(img, ::green, img.h / 3, img.h * 5 / 6, minH = 70)
+        if (greens.isEmpty()) return null
+        val tans = findButtons(img, ::tan, img.h / 3, img.h * 5 / 6, minH = 70)
+        for (g in greens) {
+            val t = tans.firstOrNull { it.y0 - g.y1 in 0..90 && kotlin.math.abs(it.cx - g.cx) <= 40 && it.w >= g.w * 0.8f && it.w <= g.w * 1.25f } ?: continue
+            // Free 標籤：Revive 右上角
+            var free = 0
+            for (y in maxOf(0, g.y0 - 40)..minOf(img.h - 1, g.y0 + 40)) for (x in maxOf(0, g.x1 - 70)..minOf(img.w - 1, g.x1 + 45))
+                if (red(img.px[y * img.w + x])) free++
+            return OutOfSpace(g, t, free >= 120, free)
+        }
+        return null
+    }
+
+    /**
+     * 過關後的畫面（Brilliant! 結果、Daily Victories、首頁）只有一個主要按鈕：畫面下半部唯一的寬綠色或橘色按鈕。
+     * 有兩個以上候選、或同時出現棕褐色按鈕（可能是彈窗的次要選項）時不回傳，避免點錯。
+     */
+    fun primaryButton(img: Img): Primary? {
+        if (outOfSpace(img) != null) return null
+        val yFrom = img.h * 9 / 16; val yTo = img.h * 15 / 16
+        val g = findButtons(img, ::green, yFrom, yTo, minH = 70)
+        val o = findButtons(img, ::orange, yFrom, yTo, minH = 70)
+        val all = g.map { Primary(Kind.GREEN, it) } + o.map { Primary(Kind.ORANGE, it) }
+        if (all.size != 1) return null
+        val p = all[0]
+        if (p.b.h > 200 || p.b.w > img.w * 0.85f) return null       // 太大：不是按鈕（例如整片背景）
+        if (findButtons(img, ::tan, yFrom, yTo, minH = 60).isNotEmpty()) return null
+        return p
+    }
+}

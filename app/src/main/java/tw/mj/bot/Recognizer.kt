@@ -30,9 +30,6 @@ object Recognizer {
     private class Pend(val l: Int, val t: Int, val f: Face)
     private var pending = ArrayList<Pend>()
 
-    /** 長時間執行的保護：線上種類上限（每一種都會讓之後的比對變慢） */
-    private const val MAX_ONLINE = 40
-
     var classified = 0; private set
     var reused = 0; private set
 
@@ -66,14 +63,17 @@ object Recognizer {
             val f = t.face ?: continue
             if (t.covered && t.coverUnknown) continue          // 壓在上面的牌看不到：看得到的範圍不可靠
             var r = lookup(t.l, t.t, f, next)
-            if (!t.covered && f.full && r.conf == TileBank.Conf.NONE && TileBank.loaded && TileBank.onlineClasses < MAX_ONLINE) {
-                // 新圖案：同位置上一幀也看過幾乎一樣的完整牌面 → 建立線上種類
+            if (!t.covered && f.full && f.measured && r.conf == TileBank.Conf.NONE && TileBank.loaded) {
+                // 新圖案：同位置上一幀也看過幾乎一樣、而且邊線量測正常的完整牌面 → 建立線上種類
+                // （v2.1：只用量測到的牌面；依幾何推算的牌面可能框錯，不能拿來當新種類的原型）
                 val p = pending.firstOrNull { abs(it.l - t.l) <= 3 && abs(it.t - t.t) <= 3 && TileBank.dist(it.f.v, f.v, null) <= 6f }
                 if (p != null) {
                     val id = TileBank.addOnline(f)
-                    Trace.log("  新牌面（圖庫沒有）：(${t.l},${t.t}) 建立線上種類 ${TileBank.name(id)}，最接近 ${TileBank.name(r.cls)}/%.0f".format(r.d1))
-                    r = TileBank.Recog(id, 0f, r.cls, r.d1, TileBank.Conf.SURE)
-                    next[next.size - 1] = Cached(t.l, t.t, true, f.v, r)
+                    if (id >= 0) {
+                        Trace.log("  新牌面（圖庫沒有）：(${t.l},${t.t}) 建立線上種類 ${TileBank.name(id)}，最接近 ${TileBank.name(r.cls)}/%.0f".format(r.d1))
+                        r = TileBank.Recog(id, 0f, r.cls, r.d1, TileBank.Conf.SURE, listOf(id to 0f) + r.top)
+                        next[next.size - 1] = Cached(t.l, t.t, true, f.v, r)
+                    }
                 } else pendNext.add(Pend(t.l, t.t, f))
             }
             if (r.sure && r.cls >= TileBank.ONLINE_BASE && f.full) TileBank.rememberOnline(r.cls, f)
