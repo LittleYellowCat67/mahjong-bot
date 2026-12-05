@@ -54,6 +54,21 @@ class LatticeScanTest {
     }
 
     /**
+     * 2026-12-05 實機熊貓活動牌：外框是亮綠竹子、牌面是滿版圖片，沒有可用的米白底或黑邊。
+     * 這是顏色無關方塊偵測的回歸案例；4 張都必須先進入盤面，後面的未知牌聚類才有機會把它們配對。
+     */
+    @Test fun colouredPictureFramesAreDetectedAndClustered() {
+        val r = Fixtures.run("panda_picture_tiles")
+        val pandas = listOf(44 to 444, 555 to 602, 172 to 1068, 428 to 1068).map { (l, t) ->
+            near(r.a, l, t, 7) ?: error("熊貓圖片牌 ($l,$t) 沒找到：${r.a.tiles}")
+        }
+        assertTrue("圖片牌必須有完整牌面", pandas.all { it.face?.full == true })
+        val types = pandas.map { p -> r.rf.type[r.a.tiles.indexOf(p)] }.toSet()
+        assertEquals("4 張熊貓應被視為同一未知種類：$types", 1, types.size)
+        assertTrue("未知圖片牌必須可供規劃配對：$types", types.first() >= TileBank.ONLINE_BASE)
+    }
+
+    /**
      * #1949（開局）：右下角的鳶尾上緣被上層牌蓋住，只看得到左緣下段（規則 C）；上層牌的底邊緊接著鳶尾牌面，
      * 看起來像一條上緣 —— 但「再往下半列」那個位置的假牌下半截是盤面底色，不能算。
      */

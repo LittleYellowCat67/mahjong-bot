@@ -291,6 +291,63 @@ object Vision {
 
     private class Run(val y: Int, val x0: Int, val x1: Int)
 
+    /**
+     * 圖片牌的後備偵測。這裡刻意不改動舊的「暗邊／米白」種子與格點掃描：
+     * 那兩個模型對遮擋推理很可靠，卻不適合把圖片內的彩色線條當作候選。
+     *
+     * 本方法只接受完整的彩色矩形框：上、左、右三邊都要長而連續。
+     * 所以它能補亮綠竹框、木框、金框等滿版圖片牌，卻不會把一條圖案線、文字或舊牌的陰影塞進格點模型。
+     */
+    private fun colouredPictureTiles(img: Img, y0: Int, y1: Int, unit: Float, wf: Int, hf: Int, known: List<Tile>): List<Tile> {
+        val w = img.w; val h = img.h; val px = img.px
+        fun diff(a: Int, b: Int): Int =
+            abs(((a shr 16) and 255) - ((b shr 16) and 255)) +
+            abs(((a shr 8) and 255) - ((b shr 8) and 255)) + abs((a and 255) - (b and 255))
+        fun chroma(c: Int): Int {
+            val r = (c shr 16) and 255; val g = (c shr 8) and 255; val b = c and 255
+            return max(r, max(g, b)) - min(r, min(g, b))
+        }
+        fun edge(out: Int, inside2: Int, inside4: Int): Boolean =
+            diff(out, inside2) >= 115 && diff(inside2, inside4) <= 135 && max(chroma(inside2), chroma(inside4)) >= 48
+        fun top(x: Int, y: Int) = y >= 3 && y + 4 < h && edge(px[(y - 3) * w + x], px[(y + 2) * w + x], px[(y + 4) * w + x])
+        fun left(x: Int, y: Int) = x >= 3 && x + 4 < w && edge(px[y * w + x - 3], px[y * w + x + 2], px[y * w + x + 4])
+        fun right(x: Int, y: Int) = x >= 4 && x + 3 < w && edge(px[y * w + x + 3], px[y * w + x - 2], px[y * w + x - 4])
+        fun fraction(a: Int, b: Int, step: Int, hit: (Int) -> Boolean): Float {
+            var n = 0; var yes = 0; var q = a
+            while (q < b) { n++; if (hit(q)) yes++; q += step }
+            return if (n == 0) 0f else yes.toFloat() / n
+        }
+        val out = ArrayList<Tile>()
+        val minRun = (0.72f * unit).toInt(); val maxRun = (1.25f * unit).toInt()
+        for (y in max(y0, 3) until min(y1, h - 5)) {
+            var x = 0
+            while (x < w - 5) {
+                if (!top(x, y)) { x++; continue }
+                val start = x
+                while (x < w - 5 && top(x, y)) x++
+                val end = x
+                if (end - start !in minRun..maxRun) continue
+                var bestX = -1; var best = 0f
+                for (lx in max(3, start - (0.18f * unit).toInt()) until start + 2) {
+                    val f = fraction(y + (0.12f * hf).toInt(), y + (0.72f * hf).toInt(), 2) { yy -> left(lx, yy) }
+                    if (f > best) { best = f; bestX = lx }
+                }
+                if (bestX < 0 || best < 0.55f) continue
+                val t = y; val l = bestX
+                if (l + wf >= w || t + hf >= h) continue
+                val topScore = fraction(l + (0.12f * wf).toInt(), l + (0.88f * wf).toInt(), 2) { xx -> top(xx, t) }
+                val rightScore = fraction(t + (0.12f * hf).toInt(), t + (0.88f * hf).toInt(), 2) { yy -> right(l + wf, yy) }
+                // 以三條完整邊確認，而非接受任兩條：可排除花牌圖案中剛好形成的彩色小框。
+                // 下緣常被下一排牌蓋住，不作必要條件；上、左、右必須都清楚可見。
+                if (topScore < 0.70f || best < 0.82f || rightScore < 0.70f) continue
+                if (known.any { abs(it.l - l) < 0.16f * unit && abs(it.t - t) < 0.16f * unit } ||
+                    out.any { abs(it.l - l) < 0.25f * unit && abs(it.t - t) < 0.25f * unit }) continue
+                out.add(Tile(l, t, l + wf, t + hf))
+            }
+        }
+        return out
+    }
+
     // 重複使用的工作陣列：Bot 只有一條分析執行緒，避免每輪配置 3~4 個 1.1M 元素的陣列（GC 壓力）。
     private var bufN = 0
     private lateinit var dark: BooleanArray
@@ -486,8 +543,12 @@ object Vision {
         val popup = seeds.size in 3..5 && unit < 90f
         val scan = if (scanEnabled && !popup) LatticeScan.scan(img, seeds, lat, wf, hf, y0, y1, ribbon, ribbonN) else null
         lastScan = scan
-        val tiles = if (scan == null || scan.added.isEmpty()) seeds else seeds + scan.added
-        if (tiles !== seeds) lat.adopt(tiles)
+        val structural = if (scan == null || scan.added.isEmpty()) seeds else seeds + scan.added
+        if (structural !== seeds) lat.adopt(structural)
+        // 圖片牌只在格點／遮擋模型完成後補入，不能反過來改變其種子與層級推論。
+        val pictures = if (popup) emptyList() else colouredPictureTiles(img, y0, y1, unit, wf, hf, structural)
+        val tiles = if (pictures.isEmpty()) structural else structural + pictures
+        if (tiles !== structural) lat.adopt(tiles)
         val legacyCov = BooleanArray(tiles.size) { it < raws.size && raws[it].legacyCov }
         val sideL = BooleanArray(tiles.size) { if (it < raws.size) raws[it].ln else sideFrac(img, tiles[it].t, tiles[it].b, tiles[it].l - (0.3f * unit).toInt(), tiles[it].l - 3, unit) > 0.6f }
         val sideR = BooleanArray(tiles.size) { if (it < raws.size) raws[it].rn else sideFrac(img, tiles[it].t, tiles[it].b, tiles[it].r + (0.05f * unit).toInt(), tiles[it].r + (0.35f * unit).toInt(), unit) > 0.6f }
