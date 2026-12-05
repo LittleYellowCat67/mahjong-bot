@@ -10,21 +10,13 @@ import org.junit.Test
  * 但托盤裡的牌在盤面上有一張完全露出、可點的同種牌。
  */
 class PlannerRegressionTest {
-    /**
-     * 必須配托盤，而且指定位置的那張牌要被正確辨識、可點、是候選的配對步。
-     * v2.1：同分的配對步不只一個時（例如 120654 #131 托盤三張都能配），選哪一個由評估決定，
-     * 所以只要求「選的是配托盤」且指定的牌辨識正確並列為配對候選，不再要求同分時一定選它。
-     */
     private fun assertMatch(name: String, type: String, l: Int, t: Int) {
-        val r = Fixtures.run(name)
-        val p = r.plan
+        val p = Fixtures.run(name).plan
         assertEquals("$name: ${p.why}\n${p.detail}", Status.MATCH, p.status)
+        assertEquals(type, TileBank.name(p.type))
         assertNotNull(p.tile)
-        assertTrue("$name: 選的牌必須可點", p.tile!!.free)
-        val i = Fixtures.tileAt(r.a, l, t)
-        assertEquals("$name ($l,$t) 的辨識", type, TileBank.name(r.rf.type[i]))
-        assertTrue("$name ($l,$t) 可點", r.a.tiles[i].free)
-        assertTrue("$name ($l,$t) 是配托盤的候選：${p.detail}", p.detail.contains("(${r.a.tiles[i].l},${r.a.tiles[i].t})${type}配"))
+        val tile = p.tile!!
+        assertTrue("$name tapped $tile", kotlin.math.abs(tile.l - l) <= 4 && kotlin.math.abs(tile.t - t) <= 4)
     }
 
     @Test fun tulip() = assertMatch("114858_00034", "F_tulip", 87, 820)

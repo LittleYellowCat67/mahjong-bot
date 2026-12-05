@@ -41,26 +41,17 @@ object Logger {
 
     private fun toBitmap(img: Img): Bitmap = Bitmap.createBitmap(img.px, img.w, img.h, Bitmap.Config.ARGB_8888)
 
-    /** 全域遞增的截圖編號（v2.1）：舊版用每次執行的步數當檔名，第二次執行會覆蓋／被誤刪前一次的圖 */
-    private var frameSeq = -1
-
-    /**
-     * 每一步的分析畫面（寬 720）。log 的 `截圖=frames/NNNNNN.jpg` 對應它，可用來重播測試。
-     * 回傳相對路徑（寫進 log）。保留最新的 [KEEP_FRAMES] 張（依修改時間，不依檔名）。
-     */
+    /** 每一步的分析畫面（寬 720）。檔名 = 步數，log 的 `截圖=frames/NNNNN.jpg` 對應它，可用來重播測試。 */
     @Synchronized
-    fun saveFrame(@Suppress("UNUSED_PARAMETER") step: Int, img: Img): String {
-        val d = dir ?: return "-"
+    fun saveFrame(step: Int, img: Img) {
+        val d = dir ?: return
         val fd = File(d, "frames")
-        if (frameSeq < 0) frameSeq = (fd.listFiles()?.mapNotNull { it.name.removeSuffix(".jpg").toIntOrNull() }?.maxOrNull() ?: 0) + 1
-        val name = "%06d.jpg".format(frameSeq++)
         val b = toBitmap(img)
         try {
-            File(fd, name).outputStream().use { b.compress(Bitmap.CompressFormat.JPEG, 60, it) }
+            File(fd, "%05d.jpg".format(step)).outputStream().use { b.compress(Bitmap.CompressFormat.JPEG, 60, it) }
         } finally { b.recycle() }
-        val all = fd.listFiles()?.filter { !it.name.startsWith("x_") }?.sortedWith(compareBy<File>({ it.lastModified() }, { it.name })) ?: return "frames/$name"
+        val all = fd.listFiles()?.filter { !it.name.startsWith("x_") }?.sortedBy { it.name } ?: return
         if (all.size > KEEP_FRAMES) all.take(all.size - KEEP_FRAMES).forEach { it.delete() }
-        return "frames/$name"
     }
 
     /** 廣告等特殊畫面（半解析度，檔名 x_時間_標籤.jpg，不會被一般截圖的保留上限刪掉，每段廣告最多 6 張） */
@@ -81,7 +72,6 @@ object Logger {
         d.deleteRecursively()
         d.mkdirs()
         File(d, "frames").mkdirs()
-        frameSeq = -1
     }
 
     /** 圖庫縮圖表：內建 36 種 + 這次執行學到的線上種類（N0, N1…；「=」後面是遊戲確認的實際種類）。 */

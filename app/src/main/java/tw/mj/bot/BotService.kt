@@ -32,28 +32,6 @@ class BotService : AccessibilityService() {
     private val exec = Executors.newSingleThreadExecutor()
     private lateinit var ads: AdCloser
     private fun prefs() = getSharedPreferences("cfg", 0)
-    /** v2.1 版面記憶：同一關重開後牌的位置不變，記住看不到的牌在哪（只在這次服務執行期間保留） */
-    private val memory = LayoutMemory()
-
-    companion object {
-        /**
-         * 使用者設定：Out of space 一律按 Restart、不按 Revive（測試者 12/04 的「revive 沒有按下來」是打錯字，原意是 Restart）。
-         * Revive 只在 App 裡勾選後才用（新的設定鍵，預設關；舊版存過的 "revive" 不沿用）。
-         */
-        const val REVIVE_KEY = "reviveOptIn"
-        /** 勾選 Revive 時，每次嘗試最多按幾次免費 Revive（之後改按 Restart） */
-        const val MAX_REVIVES = 3
-        const val LEARNED_FILE = "learned_tiles.bin"
-        /**
-         * 同一關最多重開幾次就停（防呆）。v2.1：20 → 50。模擬器中每次嘗試的過關率約 2 成，
-         * 20 次都失敗的機率約 1%，但實機若低一些就會常常停下來；過關後歸零。
-         */
-        const val MAX_RESTARTS = 50
-        /** v2.1 動作節奏：輪詢間隔（有螢幕擷取／只有無障礙截圖）與點擊後的最短等待 */
-        const val POLL_FAST_MS = 120L
-        const val POLL_SLOW_MS = 350L
-        const val POST_TAP_MS = 250L
-    }
 
     override fun onServiceConnected() {
         Logger.init(this)
@@ -62,38 +40,14 @@ class BotService : AccessibilityService() {
         addOverlay()
     }
 
-    /** v2.1：執行中學到的新牌（圖庫沒有的圖案）存在這裡，重開、換關、重新啟動都沿用 */
-    private fun learnedFile() = java.io.File(filesDir, LEARNED_FILE)
-
     private fun loadBank() {
         try {
-            // v2.1：圖庫不寫死 — App 外部檔案資料夾有 tiles.bin（用 BankBuildTool 從新的 log 重建）就用它取代內建圖庫
-            val ext = getExternalFilesDir(null)?.let { java.io.File(it, "tiles.bin") }
-            var src = "內建"
-            if (ext != null && ext.isFile) {
-                try { ext.inputStream().use { TileBank.load(it) }; src = "覆蓋檔 ${ext.path}" }
-                catch (e: Throwable) { Logger.log("覆蓋圖庫讀取失敗：$e → 改用內建"); assets.open("tiles.bin").use { TileBank.load(it) } }
-            } else assets.open("tiles.bin").use { TileBank.load(it) }
-            Logger.log("圖庫：$src，${TileBank.bankClasses} 種牌（v${BuildInfo.VERSION}）")
+            assets.open("tiles.bin").use { TileBank.load(it) }
+            Logger.log("圖庫：內建 ${TileBank.bankClasses} 種牌（v${BuildInfo.VERSION}）")
         } catch (e: Throwable) {
             // 沒有內建圖庫仍可運作：所有牌面都會走線上學習（舊版行為，但不會串接合併）
             Logger.log("圖庫載入失敗：$e → 只用線上學習")
         }
-        try {
-            val f = learnedFile()
-            if (f.isFile) Logger.log("學到的新牌：${f.inputStream().use { TileBank.loadOnline(it) }} 種（上次執行留下的）")
-        } catch (e: Throwable) { Logger.log("學到的新牌讀取失敗：$e（略過，重新學）") }
-    }
-
-    /** 有變更才存；先寫暫存檔再改名，存到一半被關掉也不會留下壞檔。 */
-    private fun saveLearned() {
-        if (!TileBank.onlineDirty) return
-        try {
-            val tmp = java.io.File(filesDir, "$LEARNED_FILE.tmp")
-            tmp.outputStream().use { TileBank.saveOnline(it) }
-            if (!tmp.renameTo(learnedFile())) { learnedFile().delete(); tmp.renameTo(learnedFile()) }
-            Logger.log("學到的新牌已存檔：${TileBank.onlineClasses} 種")
-        } catch (e: Throwable) { Logger.log("學到的新牌存檔失敗：$e") }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -105,7 +59,6 @@ class BotService : AccessibilityService() {
     override fun onInterrupt() {}
 
     override fun onDestroy() {
-        saveLearned()
         running = false
         loopGen.incrementAndGet()
         btn?.let { runCatching { (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(it) } }
@@ -168,7 +121,6 @@ class BotService : AccessibilityService() {
             loopGen.incrementAndGet()
             setBtn("▶")
             Logger.log("=== 手動停止")
-            saveLearned()
             setRecording(false)
             finishRecording(true, "stop")
         } else {
@@ -188,10 +140,8 @@ class BotService : AccessibilityService() {
 
     private fun stop(reason: String) {
         Logger.log("=== 停止：$reason")
-        saveLearned()
         running = false
         loopGen.incrementAndGet()
-        setBtn("▶")   // v2.1：自動停止後按鈕要回到 ▶（舊版停在 ■，看起來像還在跑）
         setRecording(false)
         finishRecording(true, "stop")
         toast("停止：$reason")
@@ -314,14 +264,6 @@ class BotService : AccessibilityService() {
         return s.toFloat() / a.size / 3f
     }
 
-    /** v2.1：變化明顯（RGB 合計差 > 60）的取樣點數。一張牌移動約影響 50 個以上取樣點，平均差卻只有 2 左右。 */
-    private fun changedSamples(a: IntArray, b: IntArray): Int {
-        if (a.size != b.size) return Int.MAX_VALUE
-        var n = 0
-        for (i in a.indices) if (abs(a[i] - b[i]) > 60) n++
-        return n
-    }
-
     /** 右上角選單 → Restart（座標以寬 720 的截圖為準）。 */
     private fun restart(k: Float) {
         Logger.log("=== 重新開始本關")
@@ -334,16 +276,16 @@ class BotService : AccessibilityService() {
     }
 
     /**
-     * Out of space 彈窗：按鈕位置由顏色偵測（[Screens.outOfSpace]）。v2.0 固定點 (360,1090)，
-     * 但 Restart 實際在 y≈957–1075，1090 落在按鈕下方 → 沒反應（測試者回報的「卡在 Out of space」）。
-     * 「Skip this level」一律不碰。
+     * Vita 的 Out of space 彈窗內也有四張「托盤示意牌」。它們縮小到 unit 約 77，
+     * 不是盤面（正常盤面約 105~108）；不能把這四張再送進規劃器。依使用者設定，
+     * 一律按下方 Restart，絕不碰綠色 Revive。
      */
-    private fun tapOosRestart(k: Float, b: Screens.Button?) {
+    private fun restartOutOfSpace(k: Float) {
+        Logger.log("=== OUT OF SPACE：按 Restart（不按 Revive）")
         pauseRecordingFrom(lastGameNs)
         finishRecording(false, "lost")
-        // 偵測不到按鈕時的後備位置：測試者截圖量到的 Restart 中心 (360, 1015)
-        val x = b?.cx ?: 360; val y = b?.cy ?: 1015
-        if (!tap(x * k, y * k)) Logger.log("Out of space：Restart 手勢未送達，下一輪重試")
+        // 720 寬基準：Restart 的安全中心；綠色 Revive 位於上方約 y=930。
+        if (!tap(360f * k, 1090f * k)) Logger.log("Out of space：Restart 手勢未送達，下一輪重試")
         Thread.sleep(3000)
     }
 
@@ -361,10 +303,6 @@ class BotService : AccessibilityService() {
         var failShots = 0
         var idle = 0
         var unstable = 0
-        var stableRun = 0                 // v2.1：連續幾次「幾乎沒變化」
-        var tapSig: IntArray? = null      // v2.1：點擊前一刻的畫面指紋（等畫面真的變了才繼續）
-        var tapAt = 0L
-        var stepStart = 0L                // v2.1：記錄每一步的時間（log 的「間隔=…ms」）
         var restarts = 0
         var prevSig: IntArray? = null
         val black = ArrayList<Tile>()
@@ -380,34 +318,15 @@ class BotService : AccessibilityService() {
         var lastLevelTiles = 99
         var lastFgWarn = 0L
 
-        // v2.1：Out of space／Revive、過關後畫面、版面記憶
-        var revivesUsed = 0          // 這次嘗試已按幾次 Revive
-        var reviveFails = 0          // 按了 Revive 彈窗卻沒關（連續）
-        var lastReviveAt = 0L
-        var afterRevive = false      // 下一個盤面要記錄 Revive 之後的樣子
-        var oosNoButtons = 0         // 看到彈窗示意牌、卻找不到按鈕的次數
-        var postWin = false          // 剛過關：允許按結果畫面／首頁的主要按鈕
-        var primaryTaps = 0
-        var lastPrimaryTap = 0L
-        var attemptStarted = false   // 版面記憶：這次嘗試的第一個盤面已登記
-
         fun resetLevelState() {
             black.clear(); lastCount = -1; last = null
             trayModel = ArrayList(); pairs = 0; rechecks = 0; deadStreak = 0; deadSig = null; sinceProgress = 0
             prevSig = null
             Recognizer.reset()
-            // v2.1：學到的新牌保留（重開、換關都不清掉）並存檔，下次執行沿用
-            saveLearned()
-            revivesUsed = 0; reviveFails = 0; afterRevive = false; oosNoButtons = 0
-            attemptStarted = false
         }
 
-        var consecutiveErrors = 0  // v2.1：單一輪的例外不再讓整個 bot 停止（連續 5 次才停）
         while (running && loopGen.get() == gen) {
-          try {
-            // v2.1：有螢幕擷取（MediaProjection）時截圖不限次數 → 輪詢間隔 120 ms；只有無障礙截圖時維持 350 ms（系統限制）
-            val fast = CaptureService.instance != null
-            Thread.sleep(if (fast) POLL_FAST_MS else POLL_SLOW_MS)
+            Thread.sleep(350)
 
             // ---- 廣告／商店（沿用 JellyBot 的 AdCloser）：一定在遊戲邏輯之前
             val tNow = System.currentTimeMillis()
@@ -444,93 +363,30 @@ class BotService : AccessibilityService() {
             }
             failShots = 0
 
-            // 等動畫結束（v2.1 加快但更嚴格）：
-            //  - 點擊後先確認畫面「真的變了」（被點的牌飛走），最多等 1.5 秒；避免在動畫開始前就判讀而誤判「沒反應」。
-            //  - 之後要連續 2 次（快速模式 3 張圖、約 0.25 秒）幾乎沒有變化才判讀。舊版只看全畫面平均差異，
-            //    一張牌在飛的時候平均值仍很小；現在同時數「變化明顯的取樣點」。
-            //  - 一直不穩定（背景動畫）時最多等約 1.8 秒就照樣判讀（和舊版的上限差不多）。
+            // 等動畫結束：連續兩張截圖幾乎一樣才動作（最多等 6 輪）
             val sig = signature(s.img)
             val ps = prevSig
             prevSig = sig
-            val nowMs = System.currentTimeMillis()
-            val ts = tapSig
-            if (ts != null) {
-                if (changedSamples(ts, sig) < 10 && nowMs - tapAt < 1500) { unstable++; continue }
-                tapSig = null
-                if (nowMs - tapAt >= 1500) Logger.log("  點擊後 1.5 秒畫面沒有明顯變化")
-            }
-            val calm = ps != null && sigDiff(ps, sig) <= 4f && changedSamples(ps, sig) <= 6
-            stableRun = if (calm) stableRun + 1 else 0
-            val needStable = if (fast) 2 else 1
-            val maxWait = if (fast) 15 else 6
-            if (stableRun < needStable && unstable < maxWait) {
+            if (ps == null || (sigDiff(ps, sig) > 4f && unstable < 6)) {
                 unstable++
                 continue
             }
-            if (stableRun < needStable) Logger.log("  畫面一直在變（${unstable} 輪），照樣判讀")
             unstable = 0
-            stableRun = 0
-
-            // ---- Out of space 彈窗（v2.1）：預設按 Restart（偵測按鈕實際位置）；勾選 Revive 且有 Free 標籤時才按 Revive；絕不按 Skip this level
-            val oos = Screens.outOfSpace(s.img)
-            if (oos != null) {
-                step++
-                val fname = Logger.saveFrame(step, s.img)
-                val now = System.currentTimeMillis()
-                if (lastReviveAt > 0 && now - lastReviveAt < 8000) reviveFails++    // 剛按過 Revive，彈窗還在
-                val useRevive = prefs().getBoolean(REVIVE_KEY, false) && oos.free && revivesUsed < MAX_REVIVES && reviveFails < 2
-                Logger.log("#$step Out of space 彈窗 Revive${oos.revive} Restart${oos.restart} Free=${oos.free}(${oos.freePx}px) 截圖=$fname" +
-                    (last?.let { "（上一步：${it.status} ${TileBank.name(it.type)}）" } ?: ""))
-                if (useRevive) {
-                    revivesUsed++
-                    Logger.log("=== OUT OF SPACE：按免費 Revive（本局第 $revivesUsed 次）")
-                    if (!tap(oos.revive.cx * s.k, oos.revive.cy * s.k)) Logger.log("Revive 手勢未送達，下一輪重試")
-                    lastReviveAt = now
-                    // Revive 會改變托盤／盤面（效果未經實機驗證）：一律改用畫面判讀，版面記憶這次嘗試停用
-                    trayModel = null; black.clear(); last = null; deadStreak = 0; deadSig = null; rechecks = 0
-                    sinceProgress = 0; afterRevive = true; lastCount = -1
-                    memory.suspend()
-                    prevSig = null
-                    Thread.sleep(2500)
-                } else {
-                    val why = when {
-                        !prefs().getBoolean(REVIVE_KEY, false) -> "依設定一律按 Restart"
-                        !oos.free -> "Revive 不是免費"
-                        reviveFails >= 2 -> "按 Revive 沒有反應"
-                        else -> "本局已用 $revivesUsed 次 Revive"
-                    }
-                    if (restarts >= MAX_RESTARTS) { stop("同一關已重開 $MAX_RESTARTS 次仍未過關"); break }
-                    restarts++
-                    Logger.log("=== OUT OF SPACE：按 Restart（$why），本局已消 $pairs 對，第 $restarts 次重開")
-                    tapOosRestart(s.k, oos.restart)
-                    lastReviveAt = 0
-                    resetLevelState()
-                }
-                continue
-            }
 
             val t0 = System.currentTimeMillis()
             val a = Vision.analyze(s.img)
             val tAnalyze = System.currentTimeMillis() - t0
-            consecutiveErrors = 0
             val trayN = a.tray.size
 
             // 失敗彈窗的四張縮小示意牌曾被當成盤面，造成 bot 點到彈窗內部並把
             // 示意牌加進黑名單。正常盤面不會有這個 unit，因此先於任何盤面邏輯處理。
             if (a.looksLikeOutOfSpace) {
-                // 有示意牌卻找不到按鈕（動畫中、或版面不同）：先等，連續 3 次才按後備的 Restart 位置
-                oosNoButtons++
-                Logger.log("偵測到 Out of space 示意牌（牌=${a.tiles.size} unit=${a.unit}）但找不到按鈕，第 $oosNoButtons 次")
-                if (oosNoButtons >= 3) {
-                    step++
-                    Logger.log("  → 按後備 Restart 位置 (360,1015) 截圖=${Logger.saveFrame(step, s.img)}")
-                    tapOosRestart(s.k, null)
-                    resetLevelState()
-                }
-                prevSig = null
+                Logger.log("偵測到 Out of space 示意牌：牌=${a.tiles.size} unit=${a.unit} → Restart" +
+                    (last?.let { "（上一步：${it.status} ${TileBank.name(it.type)}）" } ?: ""))
+                restartOutOfSpace(s.k)
+                resetLevelState()
                 continue
             }
-            oosNoButtons = 0
 
             val t1 = System.currentTimeMillis()
             val rf = Recognizer.recognize(a)
@@ -541,10 +397,8 @@ class BotService : AccessibilityService() {
 
             // ---- 核對上一次點擊的結果
             val lt = last
-            var tapEffective = false
             if (lt != null) {
                 val stillThere = a.tiles.indices.any { a.tiles[it].near(lt.tile) && (rf.type[it] == lt.type || lt.type < 0) }
-                tapEffective = !(stillThere && trayN == lt.trayN)
                 if (stillThere && trayN == lt.trayN) {
                     black.add(lt.tile)
                     Logger.log("  結果：上一張沒反應，標記鎖住 ${lt.tile}")
@@ -591,30 +445,11 @@ class BotService : AccessibilityService() {
                 if (idle == 0 && lastLevelTiles <= 4) {
                     Logger.log("=== 過關？（離開關卡前只剩 $lastLevelTiles 張牌）")
                     finishRecording(true, "win")
-                    postWin = true; primaryTaps = 0
-                    memory.reset()                    // 下一關版面不同
-                }
-                // v2.1：過關後的結果畫面（Brilliant!）、Daily Victories、首頁「Level N」都只有一個主要按鈕 → 按它進下一關。
-                // 不是剛過關時只按首頁的橘色「Level N」（例如從首頁啟動 bot），而且要先等一下。
-                val now = System.currentTimeMillis()
-                val p = if (prefs().getBoolean("autoNext", true)) Screens.primaryButton(s.img) else null
-                val allow = p != null && (postWin || (p.kind == Screens.Kind.ORANGE && idle >= 6))
-                if (p != null && allow && primaryTaps < 8 && now - lastPrimaryTap > 2500) {
-                    step++
-                    val fname = Logger.saveFrame(step, s.img)
-                    primaryTaps++; lastPrimaryTap = now
-                    Logger.log("#$step 非關卡畫面：按${if (p.kind == Screens.Kind.GREEN) "綠色" else "橘色"}主要按鈕 ${p.b}（第 $primaryTaps 次）截圖=$fname")
-                    tap(p.b.cx * s.k, p.b.cy * s.k)
-                    prevSig = null
-                    idle++
-                    setBtn("■ 下一關")
-                    Thread.sleep(1500)
-                    continue
                 }
                 if (idle % 4 == 0) {
                     step++
-                    val fname = Logger.saveFrame(step, s.img)
-                    Logger.log("#$step 非關卡畫面，等待中" + (if (p != null && !allow) "（有按鈕 ${p.b} 但不是剛過關，不按）" else if (primaryTaps >= 8) "（已按 8 次仍未進入關卡，停止自動按）" else "") + " 截圖=$fname")
+                    Logger.saveFrame(step, s.img)
+                    Logger.log("#$step 非關卡畫面，等待中")
                 }
                 idle++
                 setBtn("■ 等待")
@@ -623,12 +458,11 @@ class BotService : AccessibilityService() {
             if (idle > 0) {
                 idle = 0; setBtn("■")
                 val wasWin = lastLevelTiles <= 4
-                if (wasWin) restarts = 0              // 重開上限是「每一關」[MAX_RESTARTS] 次，不是整段執行累計
+                if (wasWin) restarts = 0              // 重開上限是「每一關」20 次，不是整段執行累計
                 resetLevelState()
                 trayModel = if (trayN == 0) ArrayList() else null
                 Logger.log("回到關卡畫面（托盤 $trayN 張）" + if (wasWin) "，新關卡" else "")
             }
-            postWin = false; primaryTaps = 0
 
             // 關卡畫面：這是遊戲本體（記下遊戲的 activity），開始／繼續錄影
             ads.markGame()
@@ -636,32 +470,18 @@ class BotService : AccessibilityService() {
             lastLevelTiles = a.tiles.size
             setRecording(true)
 
-            // ---- 版面記憶：這次嘗試的第一個盤面（托盤空）登記開局位置，之後每個盤面記錄「點了誰、露出誰」
-            val useMemory = prefs().getBoolean("memory", true)
-            if (!attemptStarted) {
-                attemptStarted = true
-                if (useMemory && trayN == 0 && !afterRevive) Logger.log("  版面記憶：" + memory.startAttempt(a)) else memory.suspend()
-            } else memory.observe(a, lt?.tile, tapEffective)
-            if (afterRevive) {
-                afterRevive = false
-                Logger.log("  Revive 之後：牌=${a.tiles.size} 托盤=$trayN 張 托盤容量=${a.trayCap}（未經實機驗證的效果，請看這張截圖）")
-            }
-
             step++
             val t2 = System.currentTimeMillis()
             val plan = try {
-                Planner.planWithMemory(rf, black, trayModel, rechecks, if (useMemory) memory.view(a) else null, step.toLong())
+                Planner.plan(rf, black, trayModel, rechecks)
             } catch (e: Throwable) {
                 // 規劃器本身出錯：記錄下來重試，絕不當成死局
                 Logger.log("規劃例外：" + e.stackTraceToString().take(1500))
                 Plan(Status.RECHECK, null, -1, "規劃例外，重新截圖", "")
             }
             val tPlan = System.currentTimeMillis() - t2
-            val fname = Logger.saveFrame(step, s.img)
-            val nowStep = System.currentTimeMillis()
-            val gap = if (stepStart > 0) nowStep - stepStart else 0L
-            stepStart = nowStep
-            Logger.log("#$step 牌=${a.tiles.size} 托盤=$trayN unit=${a.unit} 分析=${tAnalyze}ms 辨識=${tRec}ms 規劃=${tPlan}ms 間隔=${gap}ms 截圖=$fname")
+            Logger.saveFrame(step, s.img)
+            Logger.log("#$step 牌=${a.tiles.size} 托盤=$trayN unit=${a.unit} 分析=${tAnalyze}ms 辨識=${tRec}ms 規劃=${tPlan}ms 截圖=frames/%05d.jpg".format(step))
             Logger.log(plan.detail)
             Logger.log("  → [${plan.status}] ${plan.why}" + (plan.tile?.let { " 點(${it.l},${it.t}) 螢幕座標(${(it.cx * s.k).toInt()},${(it.cy * s.k).toInt()})" } ?: ""))
 
@@ -683,21 +503,8 @@ class BotService : AccessibilityService() {
                     else -> {}
                 }
                 val stuckTooLong = sinceProgress >= 25
-                // v2.1（只在勾選 Revive 時）：確認沒有安全的步時，故意點一張讓托盤滿出來、在彈窗按免費 Revive 繼續
-                // （Revive 不是免費時彈窗上按 Restart，結果等同重開）。預設不勾選 → 照舊從右上角選單重開。
-                if (deadStreak >= 2 && plan.status == Status.NO_SAFE_MOVE && prefs().getBoolean(REVIVE_KEY, false) &&
-                    revivesUsed < MAX_REVIVES && reviveFails < 2) {
-                    val t = Planner.overflowPick(rf, black)
-                    if (t != null && tap(t.cx * s.k, t.cy * s.k)) {
-                        Logger.log("  確認沒有安全的步：故意點 $t 讓托盤滿出來，接著在 Out of space 彈窗按免費 Revive（本局已用 $revivesUsed 次）")
-                        // 不當成一般點擊核對；萬一沒有跳出彈窗（例如其實配上了），托盤改用畫面判讀
-                        last = null; deadStreak = 0; deadSig = null; prevSig = null; trayModel = null
-                        Thread.sleep(1200)
-                        continue
-                    }
-                }
                 if (deadStreak >= 2 || stuckTooLong) {
-                    if (restarts >= MAX_RESTARTS) { stop("同一關已重開 $MAX_RESTARTS 次仍未過關"); break }
+                    if (restarts >= 20) { stop("已重開 20 次仍卡住"); break }
                     restarts++
                     Logger.log("  ${if (deadStreak >= 2) "確認沒有安全的步" else "連續 $sinceProgress 輪沒有進展"}：托盤=${plan.tray.joinToString(",", "[", "]") { TileBank.name(it) }}，本局已消 $pairs 對，第 $restarts 次重開")
                     restart(s.k)
@@ -715,17 +522,8 @@ class BotService : AccessibilityService() {
             }
             rechecks = 0
             last = LastTap(pick, plan.type, plan.status, plan.tray, trayN, step)
-            tapSig = sig; tapAt = System.currentTimeMillis()
-            prevSig = null; stableRun = 0
-            Thread.sleep(POST_TAP_MS)
-          } catch (e: Throwable) {
-            if (e is InterruptedException) throw e
-            consecutiveErrors++
-            Logger.log("本輪例外（第 $consecutiveErrors 次，略過這一輪）：" + e.stackTraceToString().take(1500))
-            if (consecutiveErrors >= 5) { stop("連續 5 輪例外：${e.javaClass.simpleName}"); break }
-            prevSig = null; last = null
-            Thread.sleep(1000)
-          }
+            prevSig = null
+            Thread.sleep(500)
         }
     }
 }

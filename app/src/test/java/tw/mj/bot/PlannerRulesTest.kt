@@ -27,9 +27,7 @@ class PlannerRulesTest {
     }
 
     private fun sure(c: Int) = TileBank.Recog(c, 3f, -1, 40f, TileBank.Conf.SURE)
-    /** 不確定的辨識；top = 最接近的兩種（Recognizer 實際會填前 4 名），最後手段的可能性判斷用它 */
-    private fun weak(c: Int, second: Int = -1) = TileBank.Recog(c, 21f, second, 23f, TileBank.Conf.WEAK,
-        listOf(c to 21f) + if (second >= 0) listOf(second to 23f) else emptyList())
+    private fun weak(c: Int, second: Int = -1) = TileBank.Recog(c, 21f, second, 23f, TileBank.Conf.WEAK)
 
     /** types: 每張牌的種類（>=0 確定；null = 不確定，用 weak 的最佳猜測 [guess]） */
     private fun frame(tiles: List<Tile>, recs: List<TileBank.Recog>, tray: List<TileBank.Recog>): RecFrame {

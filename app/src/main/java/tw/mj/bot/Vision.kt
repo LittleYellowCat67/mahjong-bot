@@ -11,7 +11,7 @@ import kotlin.math.min
  */
 class Tile(
     val l: Int, val t: Int, val r: Int, val b: Int,
-    var leftN: Boolean = false, var rightN: Boolean = false
+    val leftN: Boolean, val rightN: Boolean
 ) {
     /** 被壓住（上層有牌疊在它的牌面上）。 */
     var covered = false
@@ -32,11 +32,7 @@ class Tile(
 
 class TraySlot(val index: Int, val face: Face)
 
-class Analysis(
-    val w: Int, val h: Int, val unit: Float, val tiles: List<Tile>, val tray: List<TraySlot>,
-    /** 托盤容量（格數）：平常 4；Revive 若加長托盤會量到 5 */
-    val trayCap: Int = 4
-) {
+class Analysis(val w: Int, val h: Int, val unit: Float, val tiles: List<Tile>, val tray: List<TraySlot>) {
     /** Vita 的 Out of space 彈窗內有 4 張縮小的托盤示意牌（unit≈77，正常盤面 101~108）。 */
     val looksLikeOutOfSpace: Boolean get() = tiles.size in 3..5 && unit < 90f
 }
@@ -44,12 +40,12 @@ class Analysis(
 object Vision {
     const val W = 720
 
-    // 牌面座標相對於「上緣左端 (l,t)」與牌寬 unit 的固定比例：v2.1 以邊線量測 7,886 張完整牌面的中位數。
-    // 只在同一幀沒有足夠的可點牌可量測時使用（被壓住的牌看不到完整牌面，只能用幾何方式定位）。
+    // 牌面座標相對於「上緣左端 (l,t)」與牌寬 unit 的固定比例：由實機 log 中 6,500 張完整牌面量測
+    // （VisionCalib 測試會重新量測並比對）。被壓住的牌看不到完整的米白色範圍，只能用幾何方式定位牌面。
     const val FACE_X0 = 0.038f
     const val FACE_Y0 = 0.028f
-    const val FACE_W = 1.181f
-    const val FACE_H = 1.457f
+    const val FACE_W = 1.140f
+    const val FACE_H = 1.371f
     /** 同一層左右相鄰兩張牌的上緣左端距離（以 unit 計，實機量測 1.22~1.24） */
     const val PITCH = 1.23f
 
@@ -218,7 +214,18 @@ object Vision {
             raws.add(Raw(left, top, right, bot, cov, ln, rnb))
         }
 
-        val tiles = raws.map { Tile(it.l, it.t, it.r, it.b) }
+        // ---- 左右被夾（v2.0）：像素取樣只知道「旁邊有牌面顏色」，但那常常是「下層」的牌（上層牌疊在半格錯開的
+        // 下層牌上）。下層的牌不會擋住左右。實機點擊結果顯示舊判斷讓約 4% 實際可點的牌被當成被夾住。
+        // 現在要求：同一層的鄰位（同一列、相距 PITCH）上確實有偵測到的牌，或該鄰位左上角被更上層的牌擋住（看不到
+        // 但可能有牌）；鄰位若在螢幕外，或明明看得到卻沒有牌，就不算被夾。
+        fun slotBlocked(a: Raw, dir: Int): Boolean {
+            val sl = a.l + dir * PITCH * unit
+            if (sl + 0.5f * wf < 0 || sl + 0.5f * wf > w) return false
+            if (raws.any { it !== a && abs(it.t - a.t) <= 0.15f * unit && abs(it.l - sl) <= 0.2f * unit }) return true
+            val cx = sl + 0.12f * unit; val cy = a.t + 0.12f * unit
+            return raws.any { it !== a && it.l < cx && cx < it.r && it.t < cy && cy < it.b }
+        }
+        val tiles = raws.map { Tile(it.l, it.t, it.r, it.b, it.ln && slotBlocked(it, -1), it.rn && slotBlocked(it, +1)) }
 
         // ---- 覆蓋關係（v2.0）：一張牌只有「上緣與左上角都看得到」才會被偵測到，所以若 B 的上緣落在 A 的牌面
         // 內部，B 一定畫在 A 的上面 → B 壓住 A。這是由偵測到的幾何直接推得，不靠邊線長度門檻（舊版差 1 px
@@ -234,87 +241,26 @@ object Vision {
             a.coverUnknown = raws[i].legacyCov && a.coverers.isEmpty()
         }
 
-        // ---- 左右被夾：像素取樣只知道「旁邊有牌面顏色」，但那常常是「下層」的牌（上層牌疊在半格錯開的下層牌上）；
-        // 下層的牌不會擋住左右。要求同一層的鄰位（同一列、相距 PITCH）上確實有偵測到的牌，或該鄰位的左上角
-        // 被「可能在更上層」的牌擋住（看不到但可能有牌）；鄰位在螢幕外，或明明看得到卻沒有牌，就不算被夾。
-        // v2.1：A 自己壓住的牌在 A 的下層，不可能擋住 A 同一層的鄰位——v2.0 把它們也算進去，log 083726
-        // 的 #624（白板）、#738（菊花）因此被判成被夾住，托盤裡明明有同種牌卻重開。
-        fun slotBlocked(i: Int, dir: Int): Boolean {
-            val a = tiles[i]
-            val sl = a.l + dir * PITCH * unit
-            if (sl + 0.5f * wf < 0 || sl + 0.5f * wf > w) return false
-            if (tiles.indices.any { j -> j != i && abs(tiles[j].t - a.t) <= 0.15f * unit && abs(tiles[j].l - sl) <= 0.2f * unit }) return true
-            val cx = sl + 0.12f * unit; val cy = a.t + 0.12f * unit
-            return tiles.indices.any { j ->
-                val o = tiles[j]
-                j != i && i !in o.coverers && o.l < cx && cx < o.r && o.t < cy && cy < o.b
-            }
-        }
-        for ((i, t) in tiles.withIndex()) {
-            t.leftN = raws[i].ln && slotBlocked(i, -1)
-            t.rightN = raws[i].rn && slotBlocked(i, +1)
-        }
-
-        // ---- 牌面（v2.1）：可點／只被夾住的牌，以偵測到的左上角為錨點找「連續」的米白色欄、列，
-        // 停在牌與牌之間的邊線上——不再用 unit 推算的矩形去框（unit 估錯 3 px 就會框進隔壁的牌，
-        // 手機上 9 筒、8 筒、白板因此從 SURE 掉到 19~34，見工程報告 v2.1）。
-        // 同一個盤面所有牌一樣大：量到的牌面必須和這一幀的中位數一致（±4%），否則視為量錯（例如右邊緊貼著
-        // 另一張牌、邊線只有 1~2 px），改用中位數幾何。
-        val meas = arrayOfNulls<Face>(tiles.size)
-        for ((i, t) in tiles.withIndex()) if (!t.covered) meas[i] = Face.fromTile(img, t.l, t.t, unit)
-        val ok = meas.indices.filter { meas[it] != null }
-        fun med(f: (Int) -> Float): Float = ok.map(f).sorted()[ok.size / 2]
-        val g: FloatArray = if (ok.size >= 3) floatArrayOf(
-            med { (meas[it]!!.x0 - tiles[it].l).toFloat() }, med { (meas[it]!!.y0 - tiles[it].t).toFloat() },
-            med { (meas[it]!!.x1 - meas[it]!!.x0).toFloat() }, med { (meas[it]!!.y1 - meas[it]!!.y0).toFloat() })
-        else floatArrayOf(FACE_X0 * unit, FACE_Y0 * unit, FACE_W * unit, FACE_H * unit)
-        for (i in ok) {
-            val f = meas[i]!!; val t = tiles[i]
-            val consistent = abs((f.x1 - f.x0) - g[2]) <= 0.04f * g[2] && abs((f.y1 - f.y0) - g[3]) <= 0.04f * g[3] &&
-                abs((f.x0 - t.l) - g[0]) <= 4f && abs((f.y0 - t.t) - g[1]) <= 4f
-            if (consistent) t.face = f
-        }
-        // 被壓住的牌、量不到或量得不一致的牌：用同一幀實測的中位數位置與大小
+        // ---- 牌面
         for (t in tiles) {
-            if (t.face != null) continue
-            t.face = Face.fromGeometry(img, t, unit, g, t.coverers.map { tiles[it] }, partial = t.covered)
+            t.face = if (!t.covered) Face.fromRegion(img, t.l, t.t, t.r, t.b)
+                ?: Face.fromGeometry(img, t, unit, emptyList())
+            else Face.fromGeometry(img, t, unit, t.coverers.map { tiles[it] })
         }
 
-        return Analysis(w, h, unit, tiles, readTray(img), trayCapacity(img))
+        return Analysis(w, h, unit, tiles, readTray(img))
     }
 
-    /** 托盤：第 k 格位於 x 190+85k ~ 275+85k、y 152~262（寬 720 座標）；容量由 [trayCapacity] 量測。 */
+    /** 托盤：4 格，位於 x 190~530、y 152~262（寬 720 座標）。 */
     fun readTray(img: Img): List<TraySlot> {
         val out = ArrayList<TraySlot>()
         if (img.h < 262) return out
-        for (k in 0 until trayCapacity(img)) {
+        for (k in 0 until 4) {
             val x0 = 190 + 85 * k
-            // 牌面取「包含格子中心的那一段連續米白色」：隔壁格的牌只隔 4 px 暗縫，舊版會把它的邊也框進來
-            // （白板在托盤中單獨時距離 0、旁邊放了牌就變 28）。
-            val f = Face.fromWindow(img, x0 - 4, 146, x0 + 89, 268, x0 + 42, 200, 60, 110) ?: continue
+            val f = Face.fromRegion(img, x0, 152, x0 + 85, 262) ?: continue
             out.add(TraySlot(k, f))
         }
         return out
-    }
-
-    /**
-     * 托盤容量：托盤框右端的橘色邊（無光暈時約 131,99,61）或滿 3 張時的亮綠光暈邊所在位置。
-     * 平常在 x≈530 → 4 格。Revive 會在托盤示意圖多畫一個「+」格；若遊戲因此把托盤加長，右端會往右移，
-     * 這裡就會量到 5。量不到時保守回傳 4。
-     */
-    fun trayCapacity(img: Img): Int {
-        if (img.w < 700 || img.h < 262) return 4
-        val y = 207
-        var right = -1
-        for (x in 440 until min(img.w, 700)) {
-            val c = img.px[y * img.w + x]
-            val r = (c shr 16) and 255; val g = (c shr 8) and 255; val b = c and 255
-            val border = (r in 105..175 && g in 75..130 && b in 35..95 && r - b > 45) || (g > 170 && r < 150 && b < 130 && g - r > 60)
-            if (border) right = x
-        }
-        if (right < 0) return 4
-        val cap = Math.round((right - 190) / 85f)
-        return cap.coerceIn(4, 6)
     }
 }
 
@@ -325,8 +271,6 @@ object Vision {
 class Face(val v: IntArray, val vis: BooleanArray?) {
     /** 牌面在截圖中的範圍（除錯與幾何校正用） */
     var x0 = 0; var y0 = 0; var x1 = 0; var y1 = 0
-    /** true = 由牌面邊線實際量到；false = 依幾何推算（被壓住、或量不到） */
-    var measured = false
     val full: Boolean get() = vis == null
     val visibleCells: Int get() = vis?.count { it } ?: (W * H)
 
@@ -340,55 +284,31 @@ class Face(val v: IntArray, val vis: BooleanArray?) {
             return mn > 185 && mx - mn < 35
         }
 
-        /** 一個像素是否為牌面底色（米白）。 */
-        private fun creamAt(img: Img, x: Int, y: Int) = isCream(img.px[y * img.w + x])
-
-        /**
-         * 以 (ax, ay) 為錨點，在視窗內找牌面：欄的米白比例（取牌面中段的列）≥ 3% 的「連續」範圍，
-         * 列同理。牌與牌之間的邊線是 0%，牌面內部最暗的欄／列也有 6% 以上（實機 log 量測）。
-         * 回傳 null：錨點附近不是牌面、或量到的大小不合理。
-         */
-        fun fromWindow(img: Img, wx0a: Int, wy0a: Int, wx1a: Int, wy1a: Int, ax: Int, ay: Int, minW: Int, maxW: Int): Face? {
-            val wx0 = max(0, wx0a); val wy0 = max(0, wy0a); val wx1 = min(img.w, wx1a); val wy1 = min(img.h, wy1a)
-            if (wx1 - wx0 < 20 || wy1 - wy0 < 20 || ax !in wx0 until wx1 || ay !in wy0 until wy1) return null
-            // 欄：用錨點上下各 40% 視窗高的列來算
-            val hy0 = max(wy0, ay - (0.40f * (wy1 - wy0)).toInt()); val hy1 = min(wy1, ay + (0.40f * (wy1 - wy0)).toInt())
-            fun colFrac(x: Int): Float { var n = 0; for (y in hy0 until hy1) if (creamAt(img, x, y)) n++; return n.toFloat() / max(1, hy1 - hy0) }
-            var cx = ax
-            if (colFrac(cx) < THR) cx = (ax - 6..ax + 6).firstOrNull { it in wx0 until wx1 && colFrac(it) >= THR } ?: return null
-            var fx0 = cx; while (fx0 - 1 >= wx0 && colFrac(fx0 - 1) >= THR) fx0--
-            var fx1 = cx + 1; while (fx1 < wx1 && colFrac(fx1) >= THR) fx1++
-            val fw = fx1 - fx0
-            if (fw < minW || fw > maxW) return null
-            // 列：只用找到的牌面範圍內、去掉左右 6% 的欄
-            val vx0 = fx0 + fw * 6 / 100; val vx1 = fx1 - fw * 6 / 100
-            fun rowFrac(y: Int): Float { var n = 0; for (x in vx0 until vx1) if (creamAt(img, x, y)) n++; return n.toFloat() / max(1, vx1 - vx0) }
-            var cy = ay
-            if (rowFrac(cy) < THR) cy = (ay - 6..ay + 6).firstOrNull { it in wy0 until wy1 && rowFrac(it) >= THR } ?: return null
-            var fy0 = cy; while (fy0 - 1 >= wy0 && rowFrac(fy0 - 1) >= THR) fy0--
-            var fy1 = cy + 1; while (fy1 < wy1 && rowFrac(fy1) >= THR) fy1++
-            val fh = fy1 - fy0
-            // 牌面長寬比約 1.23（實機 124×153）；差太多代表跨過了邊線或被特效遮住
-            if (fh < fw * 1.05f || fh > fw * 1.45f) return null
-            return sample(img, fx0, fy0, fx1, fy1, null).also { it.measured = true }
+        /** 在區域內找米白色牌面，回傳完整牌面；找不到（不是牌）時回傳 null。 */
+        fun fromRegion(img: Img, x0a: Int, y0a: Int, x1a: Int, y1a: Int): Face? {
+            val x0 = max(0, x0a); val y0 = max(0, y0a); val x1 = min(img.w, x1a); val y1 = min(img.h, y1a)
+            val rw = x1 - x0; val rh = y1 - y0
+            if (rw < 20 || rh < 20) return null
+            val rowC = IntArray(rh); val colC = IntArray(rw)
+            var total = 0
+            for (y in 0 until rh) for (x in 0 until rw) {
+                if (isCream(img.px[(y0 + y) * img.w + x0 + x])) { rowC[y]++; colC[x]++; total++ }
+            }
+            if (total < 0.3f * rw * rh) return null
+            var fy0 = -1; var fy1 = -1; var fx0 = -1; var fx1 = -1
+            var nr = 0; var nc = 0
+            for (y in 0 until rh) if (rowC[y] > 0.3f * rw) { if (fy0 < 0) fy0 = y; fy1 = y; nr++ }
+            for (x in 0 until rw) if (colC[x] > 0.3f * rh) { if (fx0 < 0) fx0 = x; fx1 = x; nc++ }
+            if (nr < 10 || nc < 10) return null
+            return sample(img, x0 + fx0, y0 + fy0, x0 + fx1 + 1, y0 + fy1 + 1, null)
         }
 
-        private const val THR = 0.03f
-
-        /** 完整牌面（可點或只被左右夾住的牌）：以偵測到的左上角為錨點。 */
-        fun fromTile(img: Img, l: Int, t: Int, unit: Float): Face? =
-            fromWindow(img, l - 3, t - 3, l + (1.45f * unit).toInt(), t + (1.80f * unit).toInt(),
-                l + (0.55f * unit).toInt(), t + (0.70f * unit).toInt(), (0.85f * unit).toInt(), (1.40f * unit).toInt())
-
-        /**
-         * 被壓住的牌：牌面位置／大小 [g] = (左上角到牌面的位移 dx, dy, 寬, 高)，取自同一幀可點牌的實測中位數；
-         * 壓在上面的牌所佔的格子標為看不到。
-         */
-        fun fromGeometry(img: Img, t: Tile, unit: Float, g: FloatArray, over: List<Tile>, partial: Boolean): Face? {
-            val fx0 = t.l + g[0].toInt()
-            val fy0 = t.t + g[1].toInt()
-            val fx1 = fx0 + g[2].toInt()
-            val fy1 = fy0 + g[3].toInt()
+        /** 被壓住的牌：用 (l,t)+unit 的固定比例定位牌面，壓在上面的牌所佔的格子標為看不到。 */
+        fun fromGeometry(img: Img, t: Tile, unit: Float, over: List<Tile>): Face? {
+            val fx0 = t.l + (Vision.FACE_X0 * unit).toInt()
+            val fy0 = t.t + (Vision.FACE_Y0 * unit).toInt()
+            val fx1 = fx0 + (Vision.FACE_W * unit).toInt()
+            val fy1 = fy0 + (Vision.FACE_H * unit).toInt()
             if (fx0 < 0 || fy0 < 0 || fx1 > img.w || fy1 > img.h) return null
             val vis = BooleanArray(W * H) { true }
             val fw = (fx1 - fx0).toFloat(); val fh = (fy1 - fy0).toFloat()
@@ -400,7 +320,7 @@ class Face(val v: IntArray, val vis: BooleanArray?) {
                 val gy0 = ((o.t - pad - fy0) * H / fh).toInt()
                 for (y in max(0, gy0) until H) for (x in max(0, gx0) until min(W, gx1)) vis[y * W + x] = false
             }
-            return sample(img, fx0, fy0, fx1, fy1, if (partial) vis else null)
+            return sample(img, fx0, fy0, fx1, fy1, vis)
         }
 
         private fun sample(img: Img, x0: Int, y0: Int, x1: Int, y1: Int, vis: BooleanArray?): Face {

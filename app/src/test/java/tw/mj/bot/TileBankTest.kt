@@ -49,31 +49,4 @@ class TileBankTest {
         }
         assertTrue("$sure / $n", n > 20 && sure == n)
     }
-
-    /** v2.1：學到的新牌存檔後讀回，種類、樣本、遊戲確認的別名（存名稱）都要一樣；滿了要能騰出位置。 */
-    @Test fun learnedTypesSurviveSaveAndLoad() {
-        fun face(v: Int) = Face(IntArray(Face.W * Face.H * 3) { v }, null)
-        val a = TileBank.addOnline(face(60))
-        val b = TileBank.addOnline(face(200))
-        TileBank.rememberOnline(a, face(64))
-        val dw = Fixtures.cls("DW")
-        TileBank.confirmSame(b, dw)
-        val out = java.io.ByteArrayOutputStream()
-        TileBank.saveOnline(out)
-        assertTrue(!TileBank.onlineDirty)
-        TileBank.resetOnline()
-        assertEquals(0, TileBank.onlineClasses.toLong())
-        val n = TileBank.loadOnline(java.io.ByteArrayInputStream(out.toByteArray()))
-        assertEquals(2, n.toLong())
-        assertEquals(a, TileBank.classify(face(63)).cls)
-        assertEquals("別名讀回後仍指向白板", dw, TileBank.canonical(b))
-        // 新增的種類編號不可和讀回的重複
-        val c = TileBank.addOnline(face(120))
-        assertTrue(c != a && c != b)
-        // 滿了：丟掉沒有被確認、樣本最少的，新的仍然學得到
-        TileBank.resetOnline()
-        repeat(TileBank.MAX_ONLINE) { TileBank.addOnline(face(10 + it * 5)) }
-        assertTrue(TileBank.addOnline(face(251)) >= 0)
-        assertEquals(TileBank.MAX_ONLINE.toLong(), TileBank.onlineClasses.toLong())
-    }
 }
