@@ -30,9 +30,27 @@ class Plan(
     val nodes: Int = 0,
     val truncated: Boolean = false,
     /** 規劃採用的托盤內容（已和 bot 自己的記錄核對） */
-    val tray: List<Int> = emptyList()
+    val tray: List<Int> = emptyList(),
+    /** v2.5：規則上安全的候選（盤面索引；經驗圖記「當時還有哪些選擇」用） */
+    val candidates: IntArray = IntArray(0),
+    /** v2.5：排除死邊與三單牌高風險之後、實際挑選的候選（盤面索引） */
+    val pool: IntArray = IntArray(0),
+    /** v2.5：托盤讀法（"記錄" = 和 bot 的記錄一致；其他 = 改用畫面判讀，低信心） */
+    val trayNote: String = "",
+    /** v2.5：被排除的候選與理由（log 用；空字串 = 沒有排除） */
+    val avoided: String = ""
 ) {
     val isTap: Boolean get() = tile != null
+    /** v2.5：托盤和記錄一致、沒有看不清的格子 */
+    val trayConfident: Boolean get() = trayNote == "記錄"
+}
+
+/**
+ * v2.5 C. 規劃前的介入：經驗圖（同一副牌時的已知死邊）在「挑候選」時就排除，而不是選完一張才重排。
+ * 回傳 null = 不排除；否則是理由（寫進 log）。
+ */
+fun interface PlanGuide {
+    fun deadEdge(index: Int): String?
 }
 
 object Planner {
@@ -53,6 +71,13 @@ object Planner {
     /** 最後手段：到托盤某種的距離上限，以及最多比最佳猜測差多少 */
     const val PLAUSIBLE_D = 28f
     const val PLAUSIBLE_GAP = 8f
+    /** v2.5：走進死局（托盤 容量−1 張單牌、沒有已知的牌能配）的扣分；可點的未知牌每張有 [P_UNKNOWN_MATCH]×托盤張數 的機會救回來 */
+    @JvmStatic var DEAD_PENALTY = 60f
+    @JvmStatic var P_UNKNOWN_MATCH = 0.06f
+    /** v2.5 開關（模擬比較用） */
+    @JvmStatic var deadAware = true
+    /** v2.5：三單牌高風險＝放了之後「翻不到能配的牌」的機率 ≥ 這個值 */
+    const val HIGH_RISK = 0.6f
 
     class TrayRead(val types: List<Int>, val unknown: Int, val note: String)
 
@@ -80,7 +105,7 @@ object Planner {
         return TrayRead(vis, vis.count { it < 0 }, if (model == null) "畫面" else "畫面（記錄 ${model.size} 張≠畫面 ${tray.size} 張）")
     }
 
-    fun plan(rf: RecFrame, black: List<Tile>, trayModel: List<Int>?, rechecks: Int, timeMs: Long = TIME_MS): Plan {
+    fun plan(rf: RecFrame, black: List<Tile>, trayModel: List<Int>?, rechecks: Int, timeMs: Long = TIME_MS, guide: PlanGuide? = null): Plan {
         val t0 = System.currentTimeMillis()
         val tiles = rf.a.tiles.take(63)
         val n = tiles.size
@@ -163,15 +188,29 @@ object Planner {
             return k
         }
 
+        /** v2.5 死局：托盤已有 容量−1 張單牌、沒有任何已知可點的牌能配 → 只剩「翻開的未知牌剛好能配」這條路 */
+        fun deadValue(rem: Long, trs: IntArray): Float {
+            if (!deadAware || trs.size < cap - 1) return 0f
+            for (i in 0 until n) if (type[i] >= 0 && trs.contains(type[i]) && open(i, rem)) return 0f
+            var k = 0
+            for (i in 0 until n) if (type[i] < 0 && open(i, rem)) k++
+            var miss = 1f
+            val p = (P_UNKNOWN_MATCH * trs.count { it >= 0 }).coerceAtMost(0.6f)
+            repeat(k) { miss *= (1f - p) }
+            return -DEAD_PENALTY * miss
+        }
+
         // ---- 搜尋：V(s,d) = max( -托盤風險(s), max_m [ 得分(m) + V(s',d-1) ] )，以 (已拿走的牌, 托盤, 剩餘深度) 記憶化
         val memo = HashMap<Long, Float>()
         var nodes = 0
         var truncated = false
         fun dfs(rem: Long, trs: IntArray, depth: Int): Float {
             nodes++
-            val base = -trayPenalty(trs, rem)
-            if (depth == 0) return base
-            if (nodes > NODE_CAP || (nodes and 1023) == 0 && System.currentTimeMillis() - t0 > timeMs) { truncated = true; return base }
+            val dead = deadValue(rem, trs)
+            val base = -trayPenalty(trs, rem) + dead
+            if (depth == 0 || dead < 0f) return base
+            // v2.5：每 256 個節點看一次時間（手機上一個節點比 JVM 慢很多，舊版每 1024 個才看，log 中抽樣常超時一倍）
+            if (nodes > NODE_CAP || (nodes and 255) == 0 && System.currentTimeMillis() - t0 > timeMs) { truncated = true; return base }
             val key = (rem * 0x9E3779B97F4A7C15uL.toLong()) xor (trayKey(trs) * 31L) xor depth.toLong()
             memo[key]?.let { return it }
             var best = base
@@ -216,9 +255,41 @@ object Planner {
             }
             cands.add(Cand(i, v, idx >= 0, idx < 0 && freeSame[i] > 0))
         }
+        // ---- v2.5 C：挑選前的介入
+        //  (1) 經驗圖（只有確認同一副牌時才有）：已知會走進死局的候選先排除；
+        //  (2) 三單牌風險：放了之後托盤變成 容量−1 張單牌、而且下一步沒有任何已知可點的牌能配 →
+        //      等於把這一局交給「剛好翻出能配的牌」。有別的選擇時不走這一步。
+        //  兩者都排除後若沒有候選，就退回原本的候選（照舊不會點第 4 張不同的牌：那種候選一開始就不在 cands 裡）。
+        val avoidNotes = ArrayList<String>()
+        fun nm(i: Int) = "(${tiles[i].l},${tiles[i].t})${TileBank.name(type[i])}"
+        val deadSet = HashSet<Int>()
+        if (guide != null) for (c in cands) guide.deadEdge(c.i)?.let { deadSet.add(c.i); avoidNotes.add("${nm(c.i)} $it") }
+        fun threeSinglesRisk(c: Cand): Float {
+            if (c.match || trayArr.size + 1 < cap - 1) return 0f
+            val after = trayArr + type[c.i]
+            val rem = bit(c.i)
+            for (j in 0 until n) if (j != c.i && type[j] >= 0 && after.contains(type[j]) && open(j, rem)) return 0f
+            var k = 0
+            for (j in 0 until n) if (j != c.i && type[j] < 0 && open(j, rem)) k++
+            var miss = 1f
+            val p = (P_UNKNOWN_MATCH * after.size).coerceAtMost(0.6f)
+            repeat(k) { miss *= (1f - p) }
+            return miss
+        }
+        val risky = HashSet<Int>()
+        if (deadAware) for (c in cands) {
+            val r = threeSinglesRisk(c)
+            if (r >= HIGH_RISK) { risky.add(c.i); avoidNotes.add("${nm(c.i)} 三單牌高風險（放了之後沒有已知的牌能配，翻到能配的機會 %.0f%%）".format((1 - r) * 100)) }
+        }
+        var pool = cands.filter { it.i !in deadSet && it.i !in risky }
+        if (pool.isEmpty()) pool = cands.filter { it.i !in deadSet }
+        if (pool.isEmpty()) pool = cands
+        val avoided = if (pool.size < cands.size) avoidNotes.joinToString("；") else ""
         // 分數相近時：配托盤 > 盤面成對的第一張 > 放單牌；再比解鎖數
-        val best = cands.maxWithOrNull(compareBy<Cand>({ it.v }).thenBy { if (it.match) 2 else if (it.pair) 1 else 0 }.thenBy { reveal[it.i] })
-            ?.let { b -> cands.filter { it.v >= b.v - 0.6f }.maxWithOrNull(compareBy<Cand>({ if (it.match) 2 else if (it.pair) 1 else 0 }, { it.v }, { reveal[it.i] })) }
+        val best = pool.maxWithOrNull(compareBy<Cand>({ it.v }).thenBy { if (it.match) 2 else if (it.pair) 1 else 0 }.thenBy { reveal[it.i] })
+            ?.let { b -> pool.filter { it.v >= b.v - 0.6f }.maxWithOrNull(compareBy<Cand>({ if (it.match) 2 else if (it.pair) 1 else 0 }, { it.v }, { reveal[it.i] })) }
+        val candIdx = cands.map { it.i }.toIntArray()
+        val poolIdx = pool.map { it.i }.toIntArray()
 
         // ---- log 用的詳細資訊
         val d = StringBuilder()
@@ -247,6 +318,7 @@ object Planner {
         d.append("  候選（評分）：").append(cands.sortedByDescending { it.v }.take(5).joinToString(" ") {
             "(${tiles[it.i].l},${tiles[it.i].t})${TileBank.name(type[it.i])}${if (it.match) "配" else if (it.pair) "對" else "放"}=%.1f".format(it.v)
         }).append(" 搜尋節點=$nodes 記憶=${memo.size}${if (truncated) "（達上限，取目前最佳）" else ""} ${ms}ms")
+        if (avoided.isNotEmpty()) d.append("\n  排除的候選：").append(avoided)
 
         if (best != null) {
             val i = best.i
@@ -255,8 +327,8 @@ object Planner {
                 Status.MATCH -> "配托盤 ${TileBank.name(type[i])}"
                 Status.PAIR -> "盤面成對（第一張）${TileBank.name(type[i])}"
                 else -> "放入托盤 ${TileBank.name(type[i])}"
-            } + " 評分=%.1f".format(best.v)
-            return Plan(st, tiles[i], type[i], why, d.toString(), nodes, truncated, tray)
+            } + " 評分=%.1f".format(best.v) + if (avoided.isNotEmpty()) "（避開 ${cands.size - pool.size} 個候選，見上）" else ""
+            return Plan(st, tiles[i], type[i], why, d.toString(), nodes, truncated, tray, candIdx, poolIdx, tr.note, avoided)
         }
 
         // ---- 沒有「已知且安全」的步：分清楚原因
@@ -264,16 +336,16 @@ object Planner {
         val uncertain = physFree.filter { type[it] < 0 && rf.rec[it] != null && tiles[it].face?.full == true }
         if (physFree.isEmpty()) {
             d.append("\n  沒有偵測到可點的牌（牌=$n）")
-            return Plan(if (n == 0) Status.NO_TILES else Status.RECHECK, null, -1, "沒有可點的牌，重新截圖", d.toString(), nodes, truncated, tray)
+            return Plan(if (n == 0) Status.NO_TILES else Status.RECHECK, null, -1, "沒有可點的牌，重新截圖", d.toString(), nodes, truncated, tray, candIdx, poolIdx, tr.note)
         }
         if (uncertain.isNotEmpty()) {
             d.append("\n  不確定的可點牌：").append(uncertain.joinToString(" ") { "(${tiles[it].l},${tiles[it].t})${rf.rec[it]}" })
             if (rechecks < RECHECKS_BEFORE_PROBE)
-                return Plan(Status.RECHECK, null, -1, "可點的牌辨識不確定，重新辨識（第 ${rechecks + 1} 次）", d.toString(), nodes, truncated, tray)
+                return Plan(Status.RECHECK, null, -1, "可點的牌辨識不確定，重新辨識（第 ${rechecks + 1} 次）", d.toString(), nodes, truncated, tray, candIdx, poolIdx, tr.note)
             if (tray.size <= cap - 2) {
                 // 托盤 ≤ 2 張：放入一張未知牌最多變 3 張，不會輸；進托盤後可再辨識一次
                 val p = uncertain.minByOrNull { rf.rec[it]!!.d1 }!!
-                return Plan(Status.PROBE, tiles[p], -1, "探測：托盤 ${tray.size} 張，安全放入不確定的牌 ${rf.rec[p]}", d.toString(), nodes, truncated, tray)
+                return Plan(Status.PROBE, tiles[p], -1, "探測：托盤 ${tray.size} 張，安全放入不確定的牌 ${rf.rec[p]}", d.toString(), nodes, truncated, tray, candIdx, poolIdx, tr.note)
             }
             // 托盤已 3 張：除了配對以外任何一步都會輸（等同重開）。若有不確定的牌「可能」是托盤裡的某一種，
             // 點它不會比重開更差，而猜對就能繼續。
@@ -285,44 +357,54 @@ object Planner {
             }
             val p = uncertain.filter { plausibility(it) < Float.MAX_VALUE }.minByOrNull { plausibility(it) }
             if (p != null) return Plan(Status.PROBE, tiles[p], tray.filter { it >= 0 }.minByOrNull { rf.rec[p]!!.distTo(it) } ?: -1,
-                "最後手段：托盤已滿 3 張，點可能配對的不確定牌 ${rf.rec[p]}（不配就等同重開）", d.toString(), nodes, truncated, tray)
-            return Plan(Status.NO_SAFE_MOVE, null, -1, "沒有不會塞滿托盤的步（不確定的牌都不像托盤裡的牌）", d.toString(), nodes, truncated, tray)
+                "最後手段：托盤已滿 3 張，點可能配對的不確定牌 ${rf.rec[p]}（不配就等同重開）", d.toString(), nodes, truncated, tray, candIdx, poolIdx, tr.note)
+            return Plan(Status.NO_SAFE_MOVE, null, -1, "沒有不會塞滿托盤的步（不確定的牌都不像托盤裡的牌）", d.toString(), nodes, truncated, tray, candIdx, poolIdx, tr.note)
         }
         if (tr.unknown > 0 && trayArr.size >= cap - 1) {
             // 托盤裡有看不清的牌：它可能和某張可點的牌同種。重新辨識托盤，不要急著重開。
             if (rechecks < RECHECKS_BEFORE_PROBE + 2)
-                return Plan(Status.RECHECK, null, -1, "托盤有 ${tr.unknown} 格辨識不確定，重新辨識", d.toString(), nodes, truncated, tray)
+                return Plan(Status.RECHECK, null, -1, "托盤有 ${tr.unknown} 格辨識不確定，重新辨識", d.toString(), nodes, truncated, tray, candIdx, poolIdx, tr.note)
         }
         if (trayArr.size < cap - 1) {
             // 托盤還有空間，卻沒有任何可點的牌有可比對的牌面（特效、彈窗遮住…）：不是死局
-            return Plan(Status.RECHECK, null, -1, "可點的牌沒有可比對的牌面，重新截圖", d.toString(), nodes, truncated, tray)
+            return Plan(Status.RECHECK, null, -1, "可點的牌沒有可比對的牌面，重新截圖", d.toString(), nodes, truncated, tray, candIdx, poolIdx, tr.note)
         }
         return Plan(Status.NO_SAFE_MOVE, null, -1,
-            "沒有不會塞滿托盤的步（托盤 3 張單牌，可點的 ${physFree.size} 張都確定且無法配對）", d.toString(), nodes, truncated, tray)
+            "沒有不會塞滿托盤的步（托盤 3 張單牌，可點的 ${physFree.size} 張都確定且無法配對）", d.toString(), nodes, truncated, tray, candIdx, poolIdx, tr.note)
     }
 
     /** 版面記憶抽樣：最多幾次、總時間上限（手機上搜尋約比 JVM 測試機慢 3~5 倍，見 更新-v2.1.md） */
     const val PIMC_MAX_SAMPLES = 12
     const val PIMC_MIN_SAMPLES = 3
-    const val PIMC_BUDGET_MS = 500L
+    /** v2.5：抽樣總時間上限 400 ms（舊版 500 ms，而且單一樣本可超時；log 中常 700~900 ms）、每個樣本最多 100 ms */
+    const val PIMC_BUDGET_MS = 400L
+    const val PIMC_SAMPLE_MS = 100L
+    /** v2.5：只在「一般規劃評分最高的幾個、而且沒被排除的候選」之間投票 */
+    const val PIMC_TOP_K = 6
 
     /**
      * v2.1：有版面記憶（[LayoutMemory.View]）時，看不到的牌位置已知、種類未知。依「每種牌總數是偶數」
      * 抽樣補上未知種類，對每個樣本做完整資訊的搜尋，投票選畫面上的一步（Perfect-Information Monte Carlo）。
      * 模擬器（主關卡 600 局，同一組洗牌）：14.8% → 22.5%（只換這一項；見 更新-v2.1.md）。
      *
-     * 安全性：一律先跑一般規劃；只有一般規劃本來就要點牌（配托盤／成對／放入）時才改選，
-     * 而且只會選「畫面上、一般規劃也認為可以點」的牌；其餘情況（探測、重新辨識、沒有安全的步）照一般規劃。
+     * 安全性：一律先跑一般規劃（含 v2.5 的經驗圖排除與三單牌風險）；只有一般規劃本來就要點牌（配托盤／成對／放入）時才改選，
+     * 而且只會選「一般規劃也認為可以點、而且沒被排除」的牌（[Plan.pool] 裡評分前 [PIMC_TOP_K] 名）。
+     * 一般規劃沒有可點的牌（例如 NO_SAFE_MOVE：托盤 3 張單牌、沒有能配的牌）時，規則上已經沒有不輸的步，
+     * 抽樣也救不回來 —— 經驗與風險必須在更早、還有選擇的時候介入（見 [plan] 的 v2.5 C）。
      */
     fun planWithMemory(rf: RecFrame, black: List<Tile>, trayModel: List<Int>?, rechecks: Int,
-                       view: LayoutMemory.View?, seed: Long, budgetMs: Long = PIMC_BUDGET_MS): Plan {
-        val base = plan(rf, black, trayModel, rechecks)
+                       view: LayoutMemory.View?, seed: Long, budgetMs: Long = PIMC_BUDGET_MS, baseMs: Long = TIME_MS,
+                       guide: PlanGuide? = null): Plan {
+        val base = plan(rf, black, trayModel, rechecks, baseMs, guide)
         if (view == null || base.tile == null || base.status == Status.PROBE) return base
         val t0 = System.currentTimeMillis()
+        val budget = minOf(budgetMs, PIMC_BUDGET_MS)
         val all = view.tiles
         val v = view.visible
         val nTypes = if (TileBank.bankClasses > 0) TileBank.bankClasses else 36
         val known = IntArray(all.size) { i -> if (i < v) rf.type[i] else -1 }
+        // 投票範圍：一般規劃沒排除的候選（評分最高的幾個）
+        val allowed = base.pool.toHashSet()
         // 已知的牌（托盤 + 盤面）每種張數的奇偶：奇數 → 未知的牌裡至少還有一張這一種
         val cnt = HashMap<Int, Int>()
         for (t in base.tray) if (t >= 0) cnt[t] = (cnt[t] ?: 0) + 1
@@ -333,9 +415,9 @@ object Planner {
         val votes = HashMap<Int, Int>()
         var samples = 0
         while (samples < PIMC_MAX_SAMPLES) {
-            val left = budgetMs - (System.currentTimeMillis() - t0)
-            if (left <= 20 && samples >= PIMC_MIN_SAMPLES) break
-            if (left <= 0) break
+            val left = budget - (System.currentTimeMillis() - t0)
+            if (left <= 30 && samples >= PIMC_MIN_SAMPLES) break
+            if (left <= 10) break
             val st = known.copyOf()
             val pool = unknownIdx.shuffled(rnd).toMutableList()
             for (t in odd.shuffled(rnd)) { if (pool.isEmpty()) break; st[pool.removeAt(pool.size - 1)] = t }
@@ -343,27 +425,32 @@ object Planner {
             if (pool.isNotEmpty()) st[pool.removeAt(0)] = rnd.nextInt(nTypes)
             val rec = Array<TileBank.Recog?>(all.size) { TileBank.Recog(st[it], 0f, -1, 99f, TileBank.Conf.SURE, listOf(st[it] to 0f)) }
             val a2 = Analysis(rf.a.w, rf.a.h, rf.a.unit, all, rf.a.tray, rf.a.trayCap)
-            val p = plan(RecFrame(a2, rec, st, BooleanArray(all.size), rf.tray), black, trayModel, 0, minOf(150L, maxOf(20L, left)))
+            val p = plan(RecFrame(a2, rec, st, BooleanArray(all.size), rf.tray), black, trayModel, 0,
+                minOf(PIMC_SAMPLE_MS, maxOf(10L, left - 10)), guide)
             samples++
+            // 樣本的建議只在畫面上、而且一般規劃允許的候選之間計票
+            val ranked = p.pool.filter { it < v && it in allowed }
             val k = p.tile?.let { pt -> all.indexOfFirst { it === pt } } ?: -1
-            if (k in 0 until v) votes[k] = (votes[k] ?: 0) + 1
+            val pick = if (k in allowed) k else ranked.firstOrNull() ?: -1
+            if (pick >= 0) votes[pick] = (votes[pick] ?: 0) + 1
         }
         val ms = System.currentTimeMillis() - t0
         val baseIdx = rf.a.tiles.indexOf(base.tile)
         val top = votes.entries.sortedWith(compareByDescending<Map.Entry<Int, Int>> { it.value }.thenBy { if (it.key == baseIdx) 0 else 1 })
+            .take(PIMC_TOP_K)
         val note = "\n  ${view.note}；抽樣 $samples 次 ${ms}ms，票數：" + top.take(4).joinToString(" ") {
             "(${all[it.key].l},${all[it.key].t})${TileBank.name(rf.type[it.key])}=${it.value}"
         }
+        fun keep() = Plan(base.status, base.tile, base.type, base.why, base.detail + note, base.nodes, base.truncated, base.tray,
+            base.candidates, base.pool, base.trayNote, base.avoided)
         val pick = top.firstOrNull()?.key
-        if (samples < PIMC_MIN_SAMPLES || pick == null || pick == baseIdx || rf.type[pick] < 0 || !rf.a.tiles[pick].free ||
-            black.any { it.near(rf.a.tiles[pick]) }) {
-            return Plan(base.status, base.tile, base.type, base.why, base.detail + note, base.nodes, base.truncated, base.tray)
-        }
+        if (samples < PIMC_MIN_SAMPLES || pick == null || pick == baseIdx || pick !in allowed || rf.type[pick] < 0 || !rf.a.tiles[pick].free ||
+            black.any { it.near(rf.a.tiles[pick]) }) return keep()
         val ty = rf.type[pick]
         val tray = base.tray
         val cap = rf.a.trayCap.coerceAtLeast(SLOTS)
         val match = tray.contains(ty)
-        if (!match && tray.size >= cap - 1) return Plan(base.status, base.tile, base.type, base.why, base.detail + note, base.nodes, base.truncated, base.tray)
+        if (!match && tray.size >= cap - 1) return keep()
         val pairOnBoard = rf.a.tiles.indices.any { it != pick && rf.type[it] == ty && rf.a.tiles[it].free }
         val st = if (match) Status.MATCH else if (pairOnBoard) Status.PAIR else Status.PLACE
         val why = when (st) {
@@ -371,7 +458,7 @@ object Planner {
             Status.PAIR -> "盤面成對（第一張）${TileBank.name(ty)}"
             else -> "放入托盤 ${TileBank.name(ty)}"
         } + "（版面記憶 ${votes[pick]}/$samples 票；一般規劃選 ${base.tile?.let { "(${it.l},${it.t})" }}）"
-        return Plan(st, rf.a.tiles[pick], ty, why, base.detail + note, base.nodes, base.truncated, tray)
+        return Plan(st, rf.a.tiles[pick], ty, why, base.detail + note, base.nodes, base.truncated, tray, base.candidates, base.pool, base.trayNote, base.avoided)
     }
 
     /**

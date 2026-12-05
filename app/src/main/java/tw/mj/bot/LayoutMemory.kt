@@ -32,6 +32,13 @@ class LayoutMemory {
 
     fun reset() { entries.clear(); sig = emptyList(); attempts = 0; active = false; removed.clear(); prevTiles = emptyList(); prevIds = IntArray(0) }
 
+    /** v2.5：上一個盤面每張牌對應的位置編號（[entries] 的索引；經驗圖、模擬器版面用） */
+    val lastIds: IntArray get() = prevIds
+    /** v2.5：這次嘗試正在記錄／使用（沒有被 [suspend]） */
+    val isActive: Boolean get() = active
+    /** v2.5：這次嘗試已經拿走的位置 */
+    val removedIds: Set<Int> get() = removed
+
     /** 這次嘗試之後不再學習／使用（例如 Revive 改變了盤面、或 bot 從關卡中途開始）。 */
     fun suspend() { active = false }
 

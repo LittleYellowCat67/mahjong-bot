@@ -77,6 +77,11 @@ object TileBank {
     private var nextOnline = ONLINE_BASE
     /** 遊戲回饋確認的別名：線上種類 → 實際種類 */
     private val alias = HashMap<Int, Int>()
+    /**
+     * v2.5 D：遊戲確認過的線上種類（兩張一起被消掉、或確認是某個已知種類的別名）。
+     * 沒確認的線上種類只在這一關用（換關時 [dropUnverified] 丟掉）、不存檔：誤建的種類（裁錯的牌面、特效）不會污染之後的關卡。
+     */
+    private val verified = HashSet<Int>()
 
     fun name(cls: Int): String = when {
         cls < 0 -> "?"
@@ -109,7 +114,29 @@ object TileBank {
     }
 
     @Synchronized
-    fun resetOnline() { online.clear(); onlineProto.clear(); alias.clear(); nextOnline = ONLINE_BASE; onlineDirty = true }
+    fun resetOnline() { online.clear(); onlineProto.clear(); alias.clear(); verified.clear(); nextOnline = ONLINE_BASE; onlineDirty = true }
+
+    /** v2.5：線上種類 [cls] 被遊戲確認（兩張一起消掉）。回傳 true = 這次才確認。 */
+    @Synchronized
+    fun markVerified(cls: Int): Boolean {
+        val c = canonical(cls)
+        if (c < ONLINE_BASE || c !in onlineProto) return false
+        val added = verified.add(c)
+        if (added) onlineDirty = true
+        return added
+    }
+
+    fun isVerified(cls: Int): Boolean = canonical(cls).let { it < ONLINE_BASE || it in verified }
+    val unverifiedClasses: Int get() = onlineProto.keys.count { it !in verified && alias[it] == null }
+
+    /** v2.5：換關時丟掉沒被確認的線上種類（別名指向的、或被別名指到的不丟）。回傳丟掉的數量。 */
+    @Synchronized
+    fun dropUnverified(): Int {
+        val victims = onlineProto.keys.filter { id -> id !in verified && alias[id] == null && alias.values.none { it == id } }
+        for (v in victims) { onlineProto.remove(v); online.removeAll { it.cls == v } }
+        if (victims.isNotEmpty()) onlineDirty = true
+        return victims.size
+    }
 
     /** 兩張牌面的距離：只比內部（去掉最外一圈），±1 格對齊取最小；有 vis 時只比看得到的格子。 */
     fun dist(a: IntArray, b: IntArray, vis: BooleanArray?): Float {
@@ -222,7 +249,9 @@ object TileBank {
      */
     @Synchronized
     fun evictOnline(): Boolean {
-        val victim = onlineProto.keys.filter { id -> alias[id] == null && alias.values.none { it == id } }
+        val free = onlineProto.keys.filter { id -> alias[id] == null && alias.values.none { it == id } }
+        // v2.5：先丟沒被遊戲確認的
+        val victim = (free.filter { it !in verified }.ifEmpty { free })
             .minWithOrNull(compareBy<Int>({ id -> online.count { it.cls == id } }, { it })) ?: return false
         onlineProto.remove(victim); online.removeAll { it.cls == victim }
         onlineDirty = true
@@ -249,6 +278,7 @@ object TileBank {
             else -> return false          // 兩個內建種類：圖庫已人工核對，不因單次回饋合併
         }
         alias[from] = to
+        verified.add(from)
         onlineDirty = true
         return true
     }
@@ -279,7 +309,8 @@ object TileBank {
         val d = java.io.DataOutputStream(out.buffered())
         d.write("MJOL".toByteArray()); d.writeInt(1); d.writeInt(Face.W); d.writeInt(Face.H)
         d.writeInt(nextOnline)
-        val ids = onlineProto.keys.sorted()
+        // v2.5：只存遊戲確認過的（或有別名的）線上種類
+        val ids = onlineProto.keys.filter { it in verified || alias[it] != null || alias.values.any { a -> a == it } }.sorted()
         d.writeInt(ids.size)
         for (id in ids) {
             d.writeInt(id); d.writeUTF(alias[id]?.let { name(it) } ?: "")
@@ -317,8 +348,9 @@ object TileBank {
             }
             if (to >= 0) al[id] = to
         }
-        online.clear(); onlineProto.clear(); alias.clear()
+        online.clear(); onlineProto.clear(); alias.clear(); verified.clear()
         online.addAll(tps); onlineProto.putAll(protos); alias.putAll(al)
+        verified.addAll(protos.keys)          // 存過檔的都是確認過的（v2.4 以前存的也一律視為確認）
         nextOnline = maxOf(next, (protos.keys.maxOrNull() ?: (ONLINE_BASE - 1)) + 1)
         onlineDirty = false
         return protos.size

@@ -60,6 +60,8 @@ class TileBankTest {
         TileBank.rememberOnline(a, face(64))
         val dw = Fixtures.cls("DW")
         TileBank.confirmSame(b, dw)
+        // v2.5：只存遊戲確認過的線上種類（a 兩張一起消掉；b 有別名）。沒確認的不存，見 OnlineQuarantineTest
+        TileBank.markVerified(a)
         val out = java.io.ByteArrayOutputStream()
         TileBank.saveOnline(out)
         assertTrue(!TileBank.onlineDirty)

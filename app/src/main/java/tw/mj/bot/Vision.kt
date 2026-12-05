@@ -342,6 +342,10 @@ object Vision {
                 if (topScore < 0.70f || best < 0.82f || rightScore < 0.70f) continue
                 if (known.any { abs(it.l - l) < 0.16f * unit && abs(it.t - t) < 0.16f * unit } ||
                     out.any { abs(it.l - l) < 0.25f * unit && abs(it.t - t) < 0.25f * unit }) continue
+                // v2.5：離已知的牌不到 0.3 格（不是另一個格位：相鄰格位至少差半欄 0.6u 或半列 0.75u），
+                // 又不在它的左上方（同一格位高一層 = 往左上偏 (−0.11u,−0.13u)）→ 是那張牌的內框，不是另一張牌。
+                // 2026-12-05 Lv.6 左下角的企鵝：金色內框在牌的 (+9,+19) 處被當成第二張牌，還判成「壓住」真正的企鵝。
+                if (known.any { k -> abs(k.l - l) < 0.30f * unit && abs(k.t - t) < 0.30f * unit && !(l < k.l - 3 && t < k.t - 3) }) continue
                 out.add(Tile(l, t, l + wf, t + hf))
             }
         }
@@ -705,7 +709,35 @@ object Vision {
             } else if (r >= 220 && g >= 190 && b <= 170) yellow++
         }
         if (blue < 0.04f * unit * unit || yellow < 0.004f * unit * unit) return null
+        if (badgeStrict && !creamBody(img, t, unit)) return null
         return intArrayOf(bx0 - 3, by0 - 3, bx1 + 4, by1 + 4)
+    }
+
+    /** v2.5 開關（比較用） */
+    @JvmStatic var badgeStrict = true
+
+    /**
+     * v2.5：緞帶只出現在一般（米白牌面）的牌上。圖片牌（2026-12-05 Lv.6 的企鵝）有藍天、淺藍框和金色飾邊，
+     * 會被當成緞帶而遮掉右上角 → 同一畫面的企鵝湊不出完整牌面當原型，永遠是「不確定」、從來不點。
+     * 牌身左下（緞帶不會到的地方）米白比例：實測緞帶牌 0.65~0.73，企鵝 0.08~0.15。
+     */
+    fun creamBody(img: Img, t: Tile, unit: Float): Boolean {
+        var cream = 0; var tot = 0
+        val ya = t.t + (0.75f * unit).toInt(); val yb = min(img.h, t.t + (1.35f * unit).toInt())
+        val xa = max(0, t.l + (0.10f * unit).toInt()); val xb = min(img.w, t.l + (0.55f * unit).toInt())
+        var y = ya
+        while (y < yb) {
+            var x = xa
+            while (x < xb) {
+                val c = img.px[y * img.w + x]
+                val r = (c shr 16) and 255; val g = (c shr 8) and 255; val b = c and 255
+                val mx = max(r, max(g, b)); val mn = min(r, min(g, b))
+                tot++; if (mn > 185 && mx - mn < 35) cream++
+                x += 2
+            }
+            y += 2
+        }
+        return tot > 0 && cream >= 0.30f * tot
     }
 
     /** 托盤：第 k 格位於 x 190+85k ~ 275+85k、y 152~262（寬 720 座標）；容量由 [trayCapacity] 量測。 */

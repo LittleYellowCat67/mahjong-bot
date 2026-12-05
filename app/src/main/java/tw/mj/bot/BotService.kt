@@ -34,6 +34,8 @@ class BotService : AccessibilityService() {
     private fun prefs() = getSharedPreferences("cfg", 0)
     /** v2.1 版面記憶：同一關重開後牌的位置不變，記住看不到的牌在哪（只在這次服務執行期間保留） */
     private val memory = LayoutMemory()
+    /** v2.5：牌局身分＋嘗試經驗圖（只有確認同一副牌才剪枝） */
+    private val experience = Experience()
 
     companion object {
         /**
@@ -368,7 +370,9 @@ class BotService : AccessibilityService() {
     /** 上一次點擊的內容，下一輪用新畫面核對結果。 */
     private class LastTap(val tile: Tile, val type: Int, val status: Status, val trayBefore: List<Int>, val trayN: Int, val step: Int,
                           /** v2.2：這次配對牽涉 IQ 加分牌（點的是加分牌，或托盤裡那張是加分牌放進去的）→ 結果就是一次自動測試 */
-                          val iqTest: Boolean = false)
+                          val iqTest: Boolean = false,
+                          /** v2.5：點擊前的狀態鍵、點的位置編號、當時其他安全候選的位置編號、托盤是否和記錄一致 */
+                          val stateKey: Long = 0L, val actionId: Int = -1, val safeIds: IntArray = IntArray(0), val trayConfident: Boolean = false)
 
     /** 多重集合差：a 有、b 沒有的元素 */
     private fun minus(a: List<Int>, b: List<Int>): List<Int> { val r = a.toMutableList(); for (x in b) r.remove(x); return r }
@@ -413,6 +417,9 @@ class BotService : AccessibilityService() {
         var lastPrimaryTap = 0L
         var attemptStarted = false   // 版面記憶：這次嘗試的第一個盤面已登記
         val badgeTray = ArrayList<Int>()   // v2.2：托盤裡「由 IQ 加分牌放進去」的種類（緞帶進托盤後就消失了）
+        // v2.5：可點、卻一直認不得的牌（位置 → 連續幾步）。Lv.6 的企鵝在 v2.4 整局都是這樣，log 裡卻看不出來
+        val unknownFree = HashMap<Long, Int>()
+        val unknownWarned = HashSet<Long>()
         fun iqResult(ok: Boolean) {
             if (IqBadge.same != null) return
             if (!ok) {
@@ -437,6 +444,7 @@ class BotService : AccessibilityService() {
             saveLearned()
             revivesUsed = 0; reviveFails = 0; afterRevive = false; oosNoButtons = 0
             attemptStarted = false
+            unknownFree.clear(); unknownWarned.clear()
         }
 
         var consecutiveErrors = 0  // v2.1：單一輪的例外不再讓整個 bot 停止（連續 5 次才停）
@@ -531,7 +539,7 @@ class BotService : AccessibilityService() {
                     // Revive 會改變托盤／盤面（效果未經實機驗證）：一律改用畫面判讀，版面記憶這次嘗試停用
                     trayModel = null; black.clear(); last = null; deadStreak = 0; deadSig = null; rechecks = 0
                     sinceProgress = 0; afterRevive = true; lastCount = -1
-                    memory.suspend()
+                    memory.suspend(); experience.suspend()
                     prevSig = null
                     Thread.sleep(2500)
                 } else {
@@ -584,16 +592,22 @@ class BotService : AccessibilityService() {
             // ---- 核對上一次點擊的結果
             val lt = last
             var tapEffective = false
+            var outcome: ExperiencePolicy.TapOutcome? = null
             if (lt != null) {
                 val stillThere = a.tiles.indices.any { a.tiles[it].near(lt.tile) && (rf.type[it] == lt.type || lt.type < 0) }
                 tapEffective = !(stillThere && trayN == lt.trayN)
                 if (stillThere && trayN == lt.trayN) {
                     black.add(lt.tile)
+                    outcome = ExperiencePolicy.TapOutcome.NO_RESPONSE
                     Logger.log("  結果：上一張沒反應，標記鎖住 ${lt.tile}")
                 } else {
                     val matched = lt.status == Status.MATCH
                     val expectN = if (matched) lt.trayN - 1 else lt.trayN + 1
                     val m = trayModel
+                    outcome = if (trayN == expectN) ExperiencePolicy.TapOutcome.SUCCESS else ExperiencePolicy.TapOutcome.UNEXPECTED
+                    // v2.5 D：線上種類兩張一起被消掉 → 遊戲確認，才可以存檔、跨關沿用
+                    if (matched && trayN == expectN && lt.type >= TileBank.ONLINE_BASE && TileBank.markVerified(lt.type))
+                        Logger.log("  線上種類 ${TileBank.name(lt.type)} 已由遊戲確認（兩張一起消掉），之後會存檔")
                     when {
                         trayN == expectN -> {
                             if (m != null && lt.type >= 0) {
@@ -625,6 +639,14 @@ class BotService : AccessibilityService() {
                             trayModel = null
                         }
                     }
+                }
+            }
+            // v2.5 B/D：只有確認成功的點擊才寫進經驗圖（沒反應不寫；托盤不一致、探測 → 低信心）
+            if (lt != null && outcome != null && lt.actionId >= 0) {
+                val rec = ExperiencePolicy.record(outcome, lt.status, lt.trayConfident, memory.isActive)
+                if (rec != null) {
+                    experience.recordTap(lt.stateKey, lt.actionId, lt.safeIds, rec)
+                    Logger.log("  經驗圖：記錄這一步（${if (rec) "高信心" else "低信心：${if (outcome != ExperiencePolicy.TapOutcome.SUCCESS) "結果和預期不同" else if (lt.status == Status.PROBE) "探測不確定的牌" else "托盤和記錄不一致"}"}），軌跡 ${experience.steps} 步")
                 }
             }
             last = null
@@ -671,6 +693,12 @@ class BotService : AccessibilityService() {
                 idle = 0; setBtn("■")
                 val wasWin = lastLevelTiles <= 4
                 if (wasWin) restarts = 0              // 重開上限是「每一關」[MAX_RESTARTS] 次，不是整段執行累計
+                if (wasWin) {
+                    // v2.5 D：沒被遊戲確認的線上種類只在那一關用
+                    val dropped = TileBank.dropUnverified()
+                    if (dropped > 0) Logger.log("  換關：丟掉 $dropped 個沒被遊戲確認的線上種類（不存檔）")
+                    experience.reset()
+                }
                 resetLevelState()
                 trayModel = if (trayN == 0) ArrayList() else null
                 Logger.log("回到關卡畫面（托盤 $trayN 張）" + if (wasWin) "，新關卡" else "")
@@ -687,8 +715,23 @@ class BotService : AccessibilityService() {
             val useMemory = prefs().getBoolean("memory", true)
             if (!attemptStarted) {
                 attemptStarted = true
-                if (useMemory && trayN == 0 && !afterRevive) Logger.log("  版面記憶：" + memory.startAttempt(a)) else memory.suspend()
+                if (useMemory && trayN == 0 && !afterRevive) {
+                    Logger.log("  版面記憶：" + memory.startAttempt(a))
+                    // v2.5 A：牌局身分（同一副牌才會套用上一次的失敗分支）
+                    val fp = DealIdentity.of(a, rf)
+                    val v = experience.startAttempt(fp)
+                    Logger.log("  牌局身分：$v；開局 ${fp.size} 張、認得 ${fp.known} 張；${experience.summary()}")
+                } else { memory.suspend(); experience.suspend() }
             } else memory.observe(a, lt?.tile, tapEffective)
+            // v2.5 B/C：目前狀態、已知死邊 → 規劃前排除
+            val memOn = useMemory && memory.isActive && memory.lastIds.size == a.tiles.size && !afterRevive
+            val ids = if (memOn) memory.lastIds.copyOf() else IntArray(0)
+            val keyTray = (trayModel ?: rf.tray.map { if (it.sure) TileBank.canonical(it.cls) else -1 }).toList()
+            val stateKey = if (memOn) Experience.key(memory.removedIds, keyTray, a.trayCap) else 0L
+            if (memOn) experience.observe(stateKey)
+            val deadHere = if (memOn) experience.deadActions(stateKey) else emptySet()
+            val guide = if (deadHere.isEmpty()) null else PlanGuide { i -> if (i < ids.size && ids[i] in deadHere) "已知失敗分支（同一副牌上次從這裡走到死局）" else null }
+            if (deadHere.isNotEmpty()) Logger.log("  經驗圖：這個盤面已知 ${deadHere.size} 條失敗分支（${experience.summary()}）")
             if (afterRevive) {
                 afterRevive = false
                 Logger.log("  Revive 之後：牌=${a.tiles.size} 托盤=$trayN 張 托盤容量=${a.trayCap}（未經實機驗證的效果，請看這張截圖）")
@@ -697,13 +740,26 @@ class BotService : AccessibilityService() {
             step++
             val t2 = System.currentTimeMillis()
             val plan = try {
-                Planner.planWithMemory(rf, black, trayModel, rechecks, if (useMemory) memory.view(a) else null, step.toLong())
+                Planner.planWithMemory(rf, black, trayModel, rechecks, if (useMemory) memory.view(a) else null, step.toLong(), guide = guide)
             } catch (e: Throwable) {
                 // 規劃器本身出錯：記錄下來重試，絕不當成死局
                 Logger.log("規劃例外：" + e.stackTraceToString().take(1500))
                 Plan(Status.RECHECK, null, -1, "規劃例外，重新截圖", "")
             }
             val tPlan = System.currentTimeMillis() - t2
+            // v2.5：可點但認不得的牌持續 5 步 → log 警告一次（它和壓在下面、夾在旁邊的牌都拿不到）
+            run {
+                val now = a.tiles.indices.filter { a.tiles[it].free && rf.type[it] < 0 && black.none { b -> b.near(a.tiles[it]) } }
+                    .map { (a.tiles[it].l / 8).toLong() * 100_000L + a.tiles[it].t / 8 }.toSet()
+                unknownFree.keys.retainAll(now)
+                for (k in now) {
+                    val c = (unknownFree[k] ?: 0) + 1; unknownFree[k] = c
+                    if (c == 5 && unknownWarned.add(k)) {
+                        val t = a.tiles.first { (it.l / 8).toLong() * 100_000L + it.t / 8 == k }
+                        Logger.log("  注意：可點的牌 $t 已連續 5 步認不得（${rf.rec[a.tiles.indexOf(t)] ?: "沒有牌面"}），bot 不會點它，壓在它下面、夾在它旁邊的牌也拿不到")
+                    }
+                }
+            }
             val fname = Logger.saveFrame(step, s.img)
             val nowStep = System.currentTimeMillis()
             val gap = if (stepStart > 0) nowStep - stepStart else 0L
@@ -730,9 +786,13 @@ class BotService : AccessibilityService() {
                     else -> {}
                 }
                 val stuckTooLong = sinceProgress >= 25
+                // v2.5 D：托盤和記錄不一致時多看一次再下結論（不一致不能直接當成死局）
+                val need = if (plan.status == Status.NO_SAFE_MOVE) ExperiencePolicy.deadStreakNeeded(plan) else 2
+                if (plan.status == Status.NO_SAFE_MOVE && deadStreak == 2 && need > 2)
+                    Logger.log("  托盤（${plan.trayNote}）和記錄不一致：再看一次才判死局")
                 // v2.1（只在勾選 Revive 時）：確認沒有安全的步時，故意點一張讓托盤滿出來、在彈窗按免費 Revive 繼續
                 // （Revive 不是免費時彈窗上按 Restart，結果等同重開）。預設不勾選 → 照舊從右上角選單重開。
-                if (deadStreak >= 2 && plan.status == Status.NO_SAFE_MOVE && prefs().getBoolean(REVIVE_KEY, false) &&
+                if (deadStreak >= need && plan.status == Status.NO_SAFE_MOVE && prefs().getBoolean(REVIVE_KEY, false) &&
                     revivesUsed < MAX_REVIVES && reviveFails < 2) {
                     val t = Planner.overflowPick(rf, black)
                     if (t != null && tap(t.cx * s.k, t.cy * s.k)) {
@@ -743,7 +803,13 @@ class BotService : AccessibilityService() {
                         continue
                     }
                 }
-                if (deadStreak >= 2 || stuckTooLong) {
+                if (deadStreak >= need || stuckTooLong) {
+                    if (plan.status == Status.NO_SAFE_MOVE && deadStreak >= need) {
+                        val conf = ExperiencePolicy.deadConfident(plan, rf, deadStreak, memOn)
+                        val credit = experience.confirmDead(stateKey, conf)
+                        Logger.log("  經驗圖：" + (credit?.let { "確認死局，${it.note}；${experience.summary()}" }
+                            ?: "死局不寫入（低信心：托盤 ${plan.trayNote}、版面記憶${if (memOn) "在用" else "停用"}）"))
+                    }
                     if (restarts >= MAX_RESTARTS) { stop("同一關已重開 $MAX_RESTARTS 次仍未過關"); break }
                     restarts++
                     Logger.log("  ${if (deadStreak >= 2) "確認沒有安全的步" else "連續 $sinceProgress 輪沒有進展"}：托盤=${plan.tray.joinToString(",", "[", "]") { TileBank.name(it) }}，本局已消 $pairs 對，第 $restarts 次重開")
@@ -763,7 +829,11 @@ class BotService : AccessibilityService() {
             rechecks = 0
             val iqTest = plan.status == Status.MATCH && IqBadge.same == null && (pick.badge || plan.type in badgeTray)
             if (iqTest) Logger.log("  （自動測試：IQ 加分牌和一般的同種牌能不能消去）")
-            last = LastTap(pick, plan.type, plan.status, plan.tray, trayN, step, iqTest)
+            val pickIdx = a.tiles.indexOf(pick)
+            last = LastTap(pick, plan.type, plan.status, plan.tray, trayN, step, iqTest,
+                stateKey, if (memOn && pickIdx in ids.indices) ids[pickIdx] else -1,
+                if (memOn) plan.candidates.filter { it in ids.indices && it != pickIdx }.map { ids[it] }.toIntArray() else IntArray(0),
+                plan.trayConfident)
             tapRect = intArrayOf(pick.l, pick.t, pick.r, pick.b)
             tapFocus = focusSig(s.img, tapRect); tapAt = System.currentTimeMillis()
             prevSig = null; prevFocus = null; stableRun = 0

@@ -20,7 +20,9 @@ import kotlin.random.Random
  * 75 段 × 每段同一關重開 8 次 = 600 局；三種規劃器用同一組洗牌。
  */
 class StrategySimTool {
-    class World(val unit: Float, val L: IntArray, val T: IntArray, val R: IntArray, val B: IntArray, val cov: Array<IntArray>, val hid: Array<IntArray>) {
+    class World(val unit: Float, val L: IntArray, val T: IntArray, val R: IntArray, val B: IntArray, val cov: Array<IntArray>, val hid: Array<IntArray>,
+                /** v2.5：同一層的左右鄰（由 Vision 的立體格點得到）；null = 用像素距離猜 */
+                val sideL: Array<IntArray>? = null, val sideR: Array<IntArray>? = null) {
         val n get() = L.size
     }
 
@@ -32,16 +34,33 @@ class StrategySimTool {
             val unit = File(path).readLines().first { it.startsWith("W ") }.split(' ')[3].toFloat()
             fun ints(f: String) = if (f == "-") IntArray(0) else f.split(',').map { it.toInt() }.toIntArray()
             // 牌數要偶數：拿掉一張不壓、不擋任何牌的（合併時漏看的那一張多半在最底層）
+            fun side(r: List<String>, tag: String) = r.firstOrNull { it.startsWith(tag) }?.removePrefix(tag) ?: "-"
             if (rows.size % 2 == 1) {
                 val dep = HashSet<Int>(); rows.forEach { r -> ints(r[4]).forEach { dep.add(it) }; ints(r[5]).forEach { dep.add(it) } }
                 val drop = rows.indices.last { it !in dep }
                 fun fix(f: String): String { val c = ints(f).filter { it != drop }.map { if (it > drop) it - 1 else it }; return if (c.isEmpty()) "-" else c.joinToString(",") }
-                rows = rows.filterIndexed { i, _ -> i != drop }.map { r -> r.take(4) + fix(r[4]) + fix(r[5]) + r.drop(6) }
+                rows = rows.filterIndexed { i, _ -> i != drop }.map { r -> r.take(4) + fix(r[4]) + fix(r[5]) + r.drop(6).take(1) +
+                    r.drop(7).map { c -> if (c.startsWith("L:")) "L:" + fix(c.removePrefix("L:")) else if (c.startsWith("R:")) "R:" + fix(c.removePrefix("R:")) else c } }
             }
+            val hasSides = rows.all { r -> r.any { it.startsWith("L:") } }
             return World(unit, IntArray(rows.size) { rows[it][0].toInt() }, IntArray(rows.size) { rows[it][1].toInt() },
                 IntArray(rows.size) { rows[it][2].toInt() }, IntArray(rows.size) { rows[it][3].toInt() },
-                Array(rows.size) { ints(rows[it][4]) }, Array(rows.size) { ints(rows[it][5]) })
+                Array(rows.size) { ints(rows[it][4]) }, Array(rows.size) { ints(rows[it][5]) },
+                if (hasSides) Array(rows.size) { ints(side(rows[it], "L:")) } else null,
+                if (hasSides) Array(rows.size) { ints(side(rows[it], "R:")) } else null)
         }
+
+        /** v2.5：模擬時的規劃時間上限（手機約比 JVM 慢 3~5 倍：JVM 80 ms ≈ 手機 300 ms） */
+        val SIM_PLAN_MS: Long = System.getProperty("simPlanMs")?.toLong() ?: Planner.TIME_MS
+        val SIM_PIMC_MS: Long = System.getProperty("simPimcMs")?.toLong() ?: Planner.PIMC_BUDGET_MS
+
+        /** v2.5：固定牌種的位置（-DsimFixed=13,19,20,21）與是否「看不懂」（-DsimBlind=1） */
+        val FIXED: Set<Int> = (System.getProperty("simFixed") ?: "").split(',').filter { it.isNotEmpty() }.map { it.toInt() }.toSet()
+        const val FIXED_TYPE = 35
+        val BLIND_FIXED: Boolean = System.getProperty("simBlind") == "1"
+
+        /** 最近一局開局時看得到／可點的張數（檢查版面用） */
+        var lastVisible = 0; var lastFree = 0
 
         /** mode: "v20" = v2.0 搜尋；"v21" = v2.1 評估；"mem" = v2.1 + 版面記憶（[mem] 跨嘗試沿用） */
         /**
@@ -66,11 +85,24 @@ class StrategySimTool {
             }
         }
 
-        fun play(w: World, seed: Int, mode: String, mem: LayoutMemory?, pGuess: Double = 0.7, maxMoves: Int = 400): Result {
+        fun play(w: World, seed: Int, mode: String, mem: LayoutMemory?, pGuess: Double = 0.7, maxMoves: Int = 400,
+                 /** v2.5：嘗試經驗圖（需要 [mem] 提供位置編號）；同一副牌重玩時排除已知死邊 */
+                 exp: Experience? = null): Result {
             val rnd = Random(seed)
             val n = w.n
-            val pairs = deal(n, rnd)
-            val ty = (pairs.toList() + pairs.toList()).shuffled(rnd).toIntArray()
+            val ty: IntArray
+            if (FIXED.isEmpty()) {
+                val pairs = deal(n, rnd)
+                ty = (pairs.toList() + pairs.toList()).shuffled(rnd).toIntArray()
+            } else {
+                // v2.5：固定位置的圖片牌（例如 Lv.6 的 4 張企鵝，每次重開都在同樣位置）：牌種固定為 FIXED_TYPE，
+                // 其餘位置照常成對洗牌（不用 FIXED_TYPE）；[BLIND_FIXED] = true 時規劃器看不懂它們（v2.4 實機的情形）
+                val fx = FIXED.filter { it < n }
+                val pairs = deal(n - fx.size, rnd).map { it % FIXED_TYPE }
+                val rest = (pairs + pairs).shuffled(rnd)
+                var k = 0
+                ty = IntArray(n) { i -> if (i in fx) FIXED_TYPE else rest[k++] }
+            }
             val guessable = BooleanArray(n) { rnd.nextDouble() < pGuess }
             val rem = BooleanArray(n) { true }
             val tray = ArrayList<Int>()
@@ -81,6 +113,8 @@ class StrategySimTool {
             for (i in 0 until n) collect(i, anc[i])
             fun covered(i: Int) = w.cov[i].any { rem[it] }
             fun hasSide(i: Int, dir: Int): Boolean {
+                val sides = if (dir < 0) w.sideL else w.sideR
+                if (sides != null) return sides[i].any { rem[it] }
                 val sl = w.L[i] + dir * pitch
                 return (0 until n).any { j -> j != i && rem[j] && abs(w.T[j] - w.T[i]) <= 0.15f * u && abs(w.L[j] - sl) <= 0.2f * u }
             }
@@ -97,6 +131,7 @@ class StrategySimTool {
                 }
                 return vis >= 11
             }
+            lastVisible = (0 until n).count { visible(it) }; lastFree = (0 until n).count { visible(it) && free(it) }
             var moves = 0; var maxMs = 0L; var sumMs = 0L; var rechecks = 0
             var lastTap: Tile? = null; var first = true
             while (moves < maxMoves) {
@@ -110,7 +145,7 @@ class StrategySimTool {
                     t.covered = covered(i)
                     w.cov[i].filter { rem[it] }.forEach { c -> idx[c]?.let { t.coverers.add(it) } }
                     if (t.covered && t.coverers.isEmpty()) t.coverUnknown = true
-                    known[k] = !t.covered || guessable[i]
+                    known[k] = (!t.covered || guessable[i]) && !(BLIND_FIXED && i in FIXED)
                 }
                 val rec = Array<TileBank.Recog?>(vis.size) { k -> if (known[k]) TileBank.Recog(ty[vis[k]], 0f, -1, 99f, TileBank.Conf.SURE, listOf(ty[vis[k]] to 0f)) else null }
                 val type = IntArray(vis.size) { k -> if (known[k]) ty[vis[k]] else -1 }
@@ -118,18 +153,30 @@ class StrategySimTool {
                 val trayRec = tray.map { TileBank.Recog(it, 0f, -1, 99f, TileBank.Conf.SURE, listOf(it to 0f)) }
                 val a = Analysis(720, 1600, u, tiles, emptyList(), 4)
                 val rf = RecFrame(a, rec, type, guessed, trayRec)
+                val starting = first
                 if (mem != null) { if (first) mem.startAttempt(a) else mem.observe(a, lastTap, lastTap != null); first = false; lastTap = null }
+                var guide: PlanGuide? = null
+                var state = 0L
+                val ids = mem?.lastIds?.copyOf() ?: IntArray(0)
+                if (exp != null && mem != null) {
+                    if (starting) exp.startAttempt(DealIdentity.of(a, rf, "sim"))
+                    state = Experience.key(mem.removedIds, tray, 4)
+                    exp.observe(state)
+                    val dead = exp.deadActions(state)
+                    if (dead.isNotEmpty()) guide = PlanGuide { i -> if (i < ids.size && ids[i] in dead) "已知失敗分支" else null }
+                }
                 val t0 = System.nanoTime()
                 val plan = when (mode) {
                     "v20" -> PlannerV20Search.plan(rf, emptyList(), tray.toList(), 0)
-                    "mem" -> Planner.planWithMemory(rf, emptyList(), tray.toList(), 0, mem?.view(a), seed * 31L + moves)
-                    else -> Planner.plan(rf, emptyList(), tray.toList(), 0)
+                    "mem" -> Planner.planWithMemory(rf, emptyList(), tray.toList(), 0, mem?.view(a), seed * 31L + moves, SIM_PIMC_MS, SIM_PLAN_MS)
+                    else -> Planner.plan(rf, emptyList(), tray.toList(), 0, SIM_PLAN_MS, guide)
                 }
                 val ms = (System.nanoTime() - t0) / 1_000_000
                 maxMs = maxOf(maxMs, ms); sumMs += ms
                 val cleared = rem.count { !it } - tray.size
                 val pt = plan.tile
                 if (pt == null) {
+                    if (exp != null && mem != null && plan.status == Status.NO_SAFE_MOVE) exp.confirmDead(state, true)
                     if (plan.status == Status.RECHECK && rechecks++ < 3) continue
                     return Result(false, cleared, n, plan.status.name, moves, maxMs, sumMs)
                 }
@@ -138,6 +185,8 @@ class StrategySimTool {
                 val i = vis[k]
                 if (!free(i)) return Result(false, cleared, n, "illegal", moves, maxMs, sumMs)
                 lastTap = tiles[k]
+                if (exp != null && mem != null && k < ids.size)
+                    exp.recordTap(state, ids[k], plan.candidates.filter { it != k && it < ids.size }.map { ids[it] }.toIntArray(), true)
                 moves++
                 rem[i] = false
                 val j = tray.indexOf(ty[i])
