@@ -56,10 +56,12 @@ class MainActivity : Activity() {
             setOnClickListener { stopService(Intent(this@MainActivity, CaptureService::class.java)); refresh() }
         })
         root.addView(CheckBox(this).apply {
-            text = "錄影（5 倍縮時，每 0.2 秒一張截圖拼成；只錄關卡；過關和手動停止保留，輸掉的那局刪除；存到 影片/Movies/MahjongBot）"
+            text = "錄影（縮時，截圖拼成；只錄關卡；過關和手動停止保留，輸掉的那局刪除；存到 影片/Movies/MahjongBot）"
             isChecked = p.getBoolean("record", true)
             setOnCheckedChangeListener { _, c -> p.edit().putBoolean("record", c).apply() }
         })
+        // v2.3（使用者 12/05）：倍速改成自己填（1～100），見 SpeedSetting
+        SpeedSetting.addTo(this, root, p)
         root.addView(CheckBox(this).apply {
             text = "自動關廣告（只按關閉／Skip／角落 ✕，不點安裝、商店）"
             isChecked = p.getBoolean("adClose", true)

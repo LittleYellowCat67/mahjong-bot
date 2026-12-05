@@ -708,7 +708,7 @@ class BotService : AccessibilityService() {
             val nowStep = System.currentTimeMillis()
             val gap = if (stepStart > 0) nowStep - stepStart else 0L
             stepStart = nowStep
-            Logger.log("#$step 牌=${a.tiles.size} 托盤=$trayN unit=${a.unit} 分析=${tAnalyze}ms 辨識=${tRec}ms 規劃=${tPlan}ms 間隔=${gap}ms 截圖=$fname")
+            Logger.log("#$step 牌=${a.tiles.size}（格點補 ${a.tiles.size - a.seeds}） 托盤=$trayN unit=${a.unit} 分析=${tAnalyze}ms 辨識=${tRec}ms 規劃=${tPlan}ms 間隔=${gap}ms 截圖=$fname")
             Logger.log(plan.detail)
             Logger.log("  → [${plan.status}] ${plan.why}" + (plan.tile?.let { " 點(${it.l},${it.t}) 螢幕座標(${(it.cx * s.k).toInt()},${(it.cy * s.k).toInt()})" } ?: ""))
 

@@ -235,6 +235,7 @@ object Planner {
                 else -> "?" + TileBank.name(r.cls) + "/%.0f".format(r.d1)
             }
             d.append(" $st$ty(${t.l},${t.t})")
+            if (t.inferred) d.append('*')      // v2.3：格點掃描補上的牌
             if (t.covered && t.coverers.isNotEmpty()) d.append("[壓於").append(t.coverers.joinToString(",") { "${tiles.getOrNull(it)?.l},${tiles.getOrNull(it)?.t}" }).append("]")
             if (t.coverUnknown) d.append("[壓於?]")
         }

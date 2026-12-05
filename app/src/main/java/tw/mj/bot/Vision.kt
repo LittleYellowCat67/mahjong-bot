@@ -26,6 +26,10 @@ class Tile(
     /** v2.2：立體格點判斷出的「同一層、左／右隔壁」的牌（索引）；null = 沒有格點資訊（規劃器改用舊的距離判斷）。 */
     var nbrL: List<Int>? = null
     var nbrR: List<Int>? = null
+    /** v2.3：格點座標（半欄, 半列, 層）與所屬的格點群（-1 = 不在任何格點群）。同一群的座標可以直接相減。 */
+    var gi = 0; var gj = 0; var gz = 0; var gc = -1
+    /** v2.3：由格點掃描找到的牌（舊的邊線偵測沒找到：圖片牌、在陰影裡的牌、左上角被上層蓋住的牌）。 */
+    var inferred = false
 
     val cx: Int get() = (l + r) / 2
     val cy: Int get() = (t + b) / 2
@@ -105,19 +109,46 @@ class Lattice(val hc: Float, val hr: Float, val ox: Float, val oy: Float, privat
             }
             val c = cands(tiles[i], tiles[j])
             if (c[0][3] > tol || c[1][3] - c[0][3] < 3f || abs(c[0][0]) > 4 || abs(c[0][1]) > 4) continue
-            edges[i].add(intArrayOf(j, c[0][2].toInt()))
+            edges[i].add(intArrayOf(j, c[0][2].toInt(), c[0][0].toInt(), c[0][1].toInt()))
         }
         off = BooleanArray(n) { near[it] >= 2 && fits[it] == 0 }
+        // v2.3：同時傳遞格點座標（半欄、半列），每一群各自一個原點；群編號存在 Tile.gc
+        val gi = IntArray(n); val gj = IntArray(n); val gc = IntArray(n) { -1 }
+        var comp = 0
         for (s in 0 until n) {
             if (z[s] != Int.MIN_VALUE) continue
-            z[s] = 0
+            z[s] = 0; gc[s] = comp
             val q = ArrayDeque<Int>(); q.add(s)
             while (q.isNotEmpty()) {
                 val i = q.removeFirst()
-                for (e in edges[i]) if (z[e[0]] == Int.MIN_VALUE) { z[e[0]] = z[i] + e[1]; q.add(e[0]) }
+                for (e in edges[i]) if (z[e[0]] == Int.MIN_VALUE) {
+                    z[e[0]] = z[i] + e[1]; gi[e[0]] = gi[i] + e[2]; gj[e[0]] = gj[i] + e[3]; gc[e[0]] = comp; q.add(e[0])
+                }
             }
+            comp++
         }
         zAbs = z
+        for (i in 0 until n) {
+            val t = tiles[i]
+            t.gi = gi[i]; t.gj = gj[i]; t.gz = z[i]; t.gc = if (off!![i]) -1 else gc[i]
+        }
+    }
+
+    /**
+     * v2.3：加入格點掃描找到的牌（座標已經是主群的座標）。舊偵測的牌沿用 [solveLayers] 的結果，
+     * 掃描找到的牌一定在格點上、層數就是它的座標 —— 不重跑傳遞，舊的牌判斷結果不會因此改變。
+     */
+    fun adopt(all: List<Tile>) {
+        val oldT = zTiles; val oldZ = zAbs ?: return; val oldOff = off ?: return
+        val n = all.size
+        val z = IntArray(n); val o = BooleanArray(n)
+        for (i in 0 until n) {
+            val t = all[i]
+            val k = oldT.indexOfFirst { it === t }
+            if (k >= 0) { z[i] = oldZ[k]; o[i] = oldOff[k] }
+            else { z[i] = if (t.gc >= 0) t.gz else Int.MIN_VALUE; o[i] = false }
+        }
+        zTiles = all; zAbs = z; off = o
     }
 
     companion object {
@@ -147,10 +178,14 @@ class Lattice(val hc: Float, val hr: Float, val ox: Float, val oy: Float, privat
 class Analysis(
     val w: Int, val h: Int, val unit: Float, val tiles: List<Tile>, val tray: List<TraySlot>,
     /** 托盤容量（格數）：平常 4；Revive 若加長托盤會量到 5 */
-    val trayCap: Int = 4
+    val trayCap: Int = 4,
+    /** v2.3：邊線偵測找到的張數（其餘是格點掃描補上的，見 [Tile.inferred]） */
+    val seeds: Int = tiles.size,
+    /** v2.3：格點掃描的結果（log 用；沒有執行時 null） */
+    val scan: LatticeScan.Result? = null
 ) {
     /** Vita 的 Out of space 彈窗內有 4 張縮小的托盤示意牌（unit≈77，正常盤面 101~108）。 */
-    val looksLikeOutOfSpace: Boolean get() = tiles.size in 3..5 && unit < 90f
+    val looksLikeOutOfSpace: Boolean get() = seeds in 3..5 && unit < 90f
 }
 
 object Vision {
@@ -220,6 +255,34 @@ object Vision {
         return false
     }
 
+    /**
+     * 牌旁邊 [xa0, xb0) 這一條（牌面中段的高度）有多少比例「不是盤面底色」：旁邊有沒有東西（鄰牌、下層牌）。
+     * v2.2：旁邊的牌面常常是彩色圖案（藍色花瓣）或在上層牌的陰影裡（深灰），舊版只認米白／紅色，
+     * 會把確實有鄰牌的一側當成空的（103744 #1 五筒左邊的藍花牌）。改成「不是盤面底色」就算。
+     */
+    private fun sideFrac(img: Img, top: Int, bot: Int, xa0: Int, xb0: Int, unit: Float): Float {
+        val w = img.w; val px = img.px
+        val xa = max(0, xa0); val xb = min(w, xb0)
+        if (xb - xa < 3) return 0f
+        var tot = 0; var hit = 0
+        var y = top + (0.4f * unit).toInt()
+        while (y < bot - (0.4f * unit).toInt() && y < img.h) {
+            var x = xa
+            while (x < xb) {
+                val c = px[y * w + x]
+                tot++; if (tileLike(c) || !bgGreen(c)) hit++
+                x += 3
+            }
+            y += 6
+        }
+        return if (tot == 0) 0f else hit.toFloat() / tot
+    }
+
+    /** v2.3：格點掃描（[LatticeScan]）開關，測試比較新舊結果用；實機一律開。 */
+    @JvmStatic var scanEnabled = true
+    /** 最近一次分析的格點掃描結果（log 用） */
+    @Volatile var lastScan: LatticeScan.Result? = null
+
     private fun tileLike(c: Int): Boolean {
         val r = (c shr 16) and 255; val g = (c shr 8) and 255; val b = c and 255
         val mx = max(r, max(g, b)); val mn = min(r, min(g, b))
@@ -260,13 +323,16 @@ object Vision {
         val w = img.w; val h = img.h
         val px = img.px
         ensure(w * h)
+        var ribbonN = 0
         for (i in 0 until w * h) {
             val c = px[i]
             val r = (c shr 16) and 255; val g = (c shr 8) and 255; val b = c and 255
             val mx = max(r, max(g, b)); val mn = min(r, min(g, b))
             dark[i] = mx < 115 && g <= r + 15 && r < 100   // 排除深綠色的條子
             bright[i] = mn > 222
-            ribbon[i] = b >= 180 && b - r >= 80 && b - g >= 50 && r <= 150     // IQ 緞帶（寬鬆版，只用來接續上緣）
+            val rb = b >= 180 && b - r >= 80 && b - g >= 50 && r <= 150     // IQ 緞帶（寬鬆版，只用來接續上緣）
+            ribbon[i] = rb
+            if (rb) ribbonN++
             lumA[i] = (r + g + b) / 3
         }
 
@@ -399,26 +465,8 @@ object Vision {
                 }
             }
 
-            fun frac(xa0: Int, xb0: Int): Float {
-                val xa = max(0, xa0); val xb = min(w, xb0)
-                if (xb - xa < 3) return 0f
-                var tot = 0; var hit = 0
-                var y = top + (0.4f * unit).toInt()
-                while (y < bot - (0.4f * unit).toInt()) {
-                    var x = xa
-                    while (x < xb) {
-                        // v2.2：旁邊的牌面常常是彩色圖案（藍色花瓣）或在上層牌的陰影裡（深灰），舊版只認米白／紅色，
-                        // 會把確實有鄰牌的一側當成空的（103744 #1 五筒左邊的藍花牌）。改成「不是盤面底色」就算。
-                        val c = px[y * w + x]
-                        tot++; if (tileLike(c) || !bgGreen(c)) hit++
-                        x += 3
-                    }
-                    y += 6
-                }
-                return if (tot == 0) 0f else hit.toFloat() / tot
-            }
-            val ln = frac(left - (0.3f * unit).toInt(), left - 3) > 0.6f
-            val rnb = frac(right + (0.05f * unit).toInt(), right + (0.35f * unit).toInt()) > 0.6f
+            val ln = sideFrac(img, top, bot, left - (0.3f * unit).toInt(), left - 3, unit) > 0.6f
+            val rnb = sideFrac(img, top, bot, right + (0.05f * unit).toInt(), right + (0.35f * unit).toInt(), unit) > 0.6f
             raws.add(Raw(left, top, right, bot, cov, ln, rnb))
         }
 
@@ -429,28 +477,46 @@ object Vision {
             (raws[j].l != raws[k].l || raws[j].t != raws[k].t || j > k) } }.toHashSet()
         if (nested.isNotEmpty()) { val keep = raws.filterIndexed { j, _ -> j !in nested }; raws.clear(); raws.addAll(keep) }
 
-        val tiles = raws.map { Tile(it.l, it.t, it.r, it.b) }
+        val seeds = raws.map { Tile(it.l, it.t, it.r, it.b) }
+        val lat = Lattice.estimate(seeds, unit)
+        lat.solveLayers(seeds)
+
+        // ---- v2.3 格點掃描：對每個格點、每一層驗證「這裡有沒有一張牌」，補上邊線偵測漏掉的牌（見 LatticeScan）
+        // Out of space 彈窗的 4 張縮小示意牌（unit≈77）不是盤面，不掃描
+        val popup = seeds.size in 3..5 && unit < 90f
+        val scan = if (scanEnabled && !popup) LatticeScan.scan(img, seeds, lat, wf, hf, y0, y1, ribbon, ribbonN) else null
+        lastScan = scan
+        val tiles = if (scan == null || scan.added.isEmpty()) seeds else seeds + scan.added
+        if (tiles !== seeds) lat.adopt(tiles)
+        val legacyCov = BooleanArray(tiles.size) { it < raws.size && raws[it].legacyCov }
+        val sideL = BooleanArray(tiles.size) { if (it < raws.size) raws[it].ln else sideFrac(img, tiles[it].t, tiles[it].b, tiles[it].l - (0.3f * unit).toInt(), tiles[it].l - 3, unit) > 0.6f }
+        val sideR = BooleanArray(tiles.size) { if (it < raws.size) raws[it].rn else sideFrac(img, tiles[it].t, tiles[it].b, tiles[it].r + (0.05f * unit).toInt(), tiles[it].r + (0.35f * unit).toInt(), unit) > 0.6f }
 
         // ---- 覆蓋關係（v2.0）：一張牌只有「上緣與左上角都看得到」才會被偵測到，所以若 B 的上緣落在 A 的牌面
         // 內部，B 一定畫在 A 的上面 → B 壓住 A。這是由偵測到的幾何直接推得，不靠邊線長度門檻（舊版差 1 px
         // 就漏判，實機 log 中約 9% 的「可點」牌其實被壓住）。
         // v2.2：位移對得上立體格點時，直接用格點判斷（高 1 層以上、而且左右、上下都在半格以內才算壓住）；
         // 對不上時（假偵測、誤差大）才用重疊量的門檻。
-        val lat = Lattice.estimate(tiles, unit)
-        lat.solveLayers(tiles)
         for ((i, a) in tiles.withIndex()) {
             for ((j, o) in tiles.withIndex()) {
-                if (i == j) continue
+                if (i == j || lat.offLattice(o)) continue
+                // v2.3：兩張都在同一個格點群 → 直接用格點座標判斷（高 1 層以上、左右上下都在半格以內），不管畫面上誰的上緣比較低。
+                // 格點掃描會找到「上緣被上層牌蓋住」的牌，壓住它的牌在它的上方（例：樓梯狀疊牌，每往下一階低一層）；
+                // 舊規則只看上緣在它牌面裡的牌，這種會漏掉。
+                if (a.gc >= 0 && a.gc == o.gc && (a.inferred || o.inferred)) {
+                    if (o.gz - a.gz >= 1 && abs(o.gi - a.gi) <= 1 && abs(o.gj - a.gj) <= 1) a.coverers.add(j)
+                    continue
+                }
                 if (o.t <= a.t + 0.08f * unit || o.t >= a.b - 0.12f * unit) continue
                 val ov = min(o.r, a.r - 4) - max(o.l, a.l + 8)
-                if (ov <= 0 || lat.offLattice(o)) continue
+                if (ov <= 0) continue
                 val r = lat.rel(a, o)
                 val covers = if (r != null) r[2] >= 1 && abs(r[0]) <= 1 && abs(r[1]) <= 1
                     else o.t - a.t < COVER_MAX_DY * unit && o.l - a.l < COVER_MAX_DX * unit && ov >= COVER_OVERLAP * unit
                 if (covers) a.coverers.add(j)
             }
-            a.covered = a.coverers.isNotEmpty() || raws[i].legacyCov
-            a.coverUnknown = raws[i].legacyCov && a.coverers.isEmpty()
+            a.covered = a.coverers.isNotEmpty() || legacyCov[i]
+            a.coverUnknown = legacyCov[i] && a.coverers.isEmpty()
         }
 
         // ---- 左右被夾：像素取樣只知道「旁邊有牌面顏色」，但那常常是「下層」的牌（上層牌疊在半格錯開的下層牌上）；
@@ -479,8 +545,8 @@ object Vision {
             }
         }
         for ((i, t) in tiles.withIndex()) {
-            t.leftN = raws[i].ln && slotBlocked(i, -1)
-            t.rightN = raws[i].rn && slotBlocked(i, +1)
+            t.leftN = sideL[i] && slotBlocked(i, -1)
+            t.rightN = sideR[i] && slotBlocked(i, +1)
             fun nbrs(dir: Int) = tiles.indices.filter { j -> j != i && lat.rel(t, tiles[j])?.let { it[2] == 0 && it[0] == 2 * dir && abs(it[1]) <= 1 } == true }
             t.nbrL = nbrs(-1); t.nbrR = nbrs(+1)
         }
@@ -560,7 +626,7 @@ object Vision {
         }
 
         // 托盤的「圖片牌」後備判讀只在盤面上真的有牌時才用：首頁的「Vita」標誌剛好落在托盤格的位置，會被當成一張牌
-        return Analysis(w, h, unit, tiles, readTray(img, pictureFallback = tiles.size >= 2), trayCapacity(img))
+        return Analysis(w, h, unit, tiles, readTray(img, pictureFallback = tiles.size >= 2), trayCapacity(img), seeds.size, scan)
     }
 
     /** IQ 緞帶的範圍（x0,y0,x1,y1），沒有緞帶回傳 null。只看牌的右上角：緞帶固定在那裡。 */
@@ -720,12 +786,15 @@ class Face(val v: IntArray, val vis: BooleanArray?) {
             val vis = BooleanArray(W * H) { true }
             val fw = (fx1 - fx0).toFloat(); val fh = (fy1 - fy0).toFloat()
             for (o in over) {
-                // 上層牌本體加上它投在下層牌面上的陰影（約 0.06 unit）
+                // 上層牌本體（牌面＋右邊、下面的立體邊）加上它投在下層牌面上的陰影（約 0.06 unit）。
+                // v2.3：壓在上面的牌也可能在它的上方（格點掃描找到的「上緣被蓋住」的牌，例如樓梯狀疊牌），
+                // 所以上下左右都用上層牌實際的範圍，不再一律遮到牌面底部。
                 val pad = (0.06f * unit).toInt()
                 val gx0 = ((o.l - pad - fx0) * W / fw).toInt()
-                val gx1 = ((o.r + 2 - fx0) * W / fw).toInt() + 1
+                val gx1 = ((o.l + (1.27f * unit).toInt() + 2 - fx0) * W / fw).toInt() + 1
                 val gy0 = ((o.t - pad - fy0) * H / fh).toInt()
-                for (y in max(0, gy0) until H) for (x in max(0, gx0) until min(W, gx1)) vis[y * W + x] = false
+                val gy1 = ((o.t + (1.56f * unit).toInt() + pad - fy0) * H / fh).toInt() + 1
+                for (y in max(0, gy0) until min(H, gy1)) for (x in max(0, gx0) until min(W, gx1)) vis[y * W + x] = false
             }
             return sample(img, fx0, fy0, fx1, fy1, if (partial) vis else null)
         }
@@ -744,6 +813,9 @@ class Face(val v: IntArray, val vis: BooleanArray?) {
         private fun sample(img: Img, x0: Int, y0: Int, x1: Int, y1: Int, vis: BooleanArray?): Face {
             // 牌面底色：看得到的米白色像素平均。陰影、托盤或過場會讓整張牌變暗，用底色把它拉回 235。
             var sr = 0L; var sg = 0L; var sb = 0L; var n = 0
+            // v2.3：被點過、但被夾住的牌，遊戲會把整張蓋上一層灰（米白 245 → 約 145，各色等比例變暗，log 20261205 #1986 起
+            // 「Locked by left and right」之後的發、梅）。沒有米白色時，改用「大片、不飽和的灰」當底色拉回 235。
+            var gr = 0L; var gg = 0L; var gb = 0L; var ng = 0; var tot = 0
             val bw = max(1, x1 - x0); val bh = max(1, y1 - y0)
             var y = y0
             while (y < y1) {
@@ -752,12 +824,17 @@ class Face(val v: IntArray, val vis: BooleanArray?) {
                     val gx = (x - x0) * W / bw; val gy = (y - y0) * H / bh
                     if (vis == null || vis[gy * W + gx]) {
                         val c = img.px[y * img.w + x]
-                        if (isCream(c)) { sr += (c shr 16) and 255; sg += (c shr 8) and 255; sb += c and 255; n++ }
+                        val r = (c shr 16) and 255; val g = (c shr 8) and 255; val b = c and 255
+                        if (isCream(c)) { sr += r; sg += g; sb += b; n++ }
+                        val mx = max(r, max(g, b)); val mn = min(r, min(g, b))
+                        if (mx - mn < 24 && mn >= 90 && mx <= 215) { gr += r; gg += g; gb += b; ng++ }
+                        tot++
                     }
                     x += 2
                 }
                 y += 2
             }
+            if (n <= 20 && ng >= 0.35f * tot && ng > 20) { sr = gr; sg = gg; sb = gb; n = ng }
             val kr = if (n > 20) 235f * n / sr.coerceAtLeast(1) else 1f
             val kg = if (n > 20) 235f * n / sg.coerceAtLeast(1) else 1f
             val kb = if (n > 20) 235f * n / sb.coerceAtLeast(1) else 1f

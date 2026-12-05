@@ -10,8 +10,8 @@ android {
         applicationId = "tw.mj.bot"
         minSdk = 30
         targetSdk = 34
-        versionCode = 9
-        versionName = "2.2"
+        versionCode = 10
+        versionName = "2.3"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

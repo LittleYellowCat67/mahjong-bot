@@ -22,11 +22,18 @@ import java.util.Locale
  * by shifting timestamps, so the result is ONE continuous, already-stitched MP4 per session.
  * Saved to Movies/MahjongBot when finished.
  *
- * v2.1（使用者 12/04）：改成 [SPEEDUP] 倍縮時，以截圖拼成 — 每 [SAMPLE_NS]（0.2 秒）只取一張螢幕擷取畫面，
- * 時間軸壓縮 5 倍 → 影片 25 fps、長度約為實際的 1/5。剪接規則與 JellyBot 相同（只錄關卡畫面；廣告、彈窗、過場剪掉；
+ * v2.1（使用者 12/04）：改成縮時，以截圖拼成。剪接規則與 JellyBot 相同（只錄關卡畫面；廣告、彈窗、過場剪掉；
  * 結束時裁到最後一張關卡畫面；輸掉的那局刪除，過關和手動停止保留），這些都以「實際時間」計算，縮時只在寫檔時套用。
+ *
+ * v2.3（使用者 12/05「倍速改成填值 1～100」）：倍速 [speedup] 由設定頁填寫（1 = 原速，100 = 100 倍），開始錄影時讀取。
+ * 影片固定約 25 fps：每 [sampleNs] = 倍速 × 40 ms 取一張螢幕擷取畫面（5 倍 = 0.2 秒一張，和 v2.1 相同）；
+ * 位元率依「每張約 50 KB」換算（5 倍 = 2 Mbit/s 實際時間，和 v2.1 相同），倍速很低時最多 4 Mbit/s。
  */
 class Recorder(private val ctx: Context, srcW: Int, srcH: Int) {
+    /** 縮時倍數：影片時間 = 實際時間 / speedup（設定頁填的值，1~100） */
+    val speedup: Int = clampSpeed(ctx.getSharedPreferences("cfg", 0).getInt(SPEED_KEY, DEFAULT_SPEED))
+    /** 截圖間隔（實際時間）：倍速 × 40 ms → 縮時後 25 fps */
+    private val sampleNs: Long = speedup * 40_000_000L
     private val outW = (srcW / 2) and -2
     private val outH = (srcH / 2) and -2
     private val file = File(ctx.cacheDir, "rec_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())}.mp4")
@@ -58,26 +65,29 @@ class Recorder(private val ctx: Context, srcW: Int, srcH: Int) {
     @Volatile private var cutUs = Long.MAX_VALUE
 
     companion object {
-        /** 縮時倍數：影片時間 = 實際時間 / SPEEDUP */
-        const val SPEEDUP = 5
-        /** 截圖間隔（實際時間）：0.2 秒一張 → 5 倍縮時後 25 fps */
-        const val SAMPLE_NS = 200_000_000L
+        /** 設定鍵：錄影倍速（1~100） */
+        const val SPEED_KEY = "recSpeed"
+        const val DEFAULT_SPEED = 5
+        const val MIN_SPEED = 1
+        const val MAX_SPEED = 100
+        fun clampSpeed(v: Int) = v.coerceIn(MIN_SPEED, MAX_SPEED)
     }
 
     init {
         val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, outW, outH).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            // 編碼器看到的是「實際時間」的 5 fps：每秒 2 Mbit = 每張約 50 KB（縮時後影片約 10 Mbps）
-            setInteger(MediaFormat.KEY_BIT_RATE, 2_000_000)
-            setInteger(MediaFormat.KEY_FRAME_RATE, (1_000_000_000L * SPEEDUP / SAMPLE_NS).toInt())
-            // 關鍵影格間隔以實際時間計：10 秒 = 縮時後每 2 秒一張
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2 * SPEEDUP)
+            // 編碼器看到的是「實際時間」的 25/倍速 fps：每張約 50 KB（5 倍 = 每秒 2 Mbit，縮時後影片約 10 Mbps）
+            setInteger(MediaFormat.KEY_BIT_RATE, (10_000_000 / speedup).coerceIn(100_000, 4_000_000))
+            // 和 v2.1 相同：填縮時後的 25 fps（1e9 × 倍速 / 截圖間隔）
+            setInteger(MediaFormat.KEY_FRAME_RATE, (1_000_000_000L * speedup / sampleNs).toInt())
+            // 關鍵影格間隔以實際時間計：2 × 倍速 秒 = 縮時後每 2 秒一張
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2 * speedup)
         }
         codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         surface = codec.createInputSurface()
         codec.start()
         drain = Thread({ drainLoop() }, "rec-drain").apply { start() }
-        BotLog.add("recorder: started ${outW}x$outH -> ${file.name}")
+        BotLog.add("recorder: started ${outW}x$outH -> ${file.name} (${speedup}x time-lapse, 1 screenshot / ${sampleNs / 1_000_000} ms)")
     }
 
     @Synchronized fun setActive(on: Boolean) {
@@ -112,11 +122,11 @@ class Recorder(private val ctx: Context, srcW: Int, srcH: Int) {
     private fun lastResumeNs() = shifts.lastOrNull()?.first ?: 0L
     @Synchronized private fun dropped(us: Long) = drops.any { us >= it[0] && us < it[1] }
 
-    /** Draw one captured frame (called from the capture thread). v2.1: only one screenshot per [SAMPLE_NS] is kept. */
+    /** Draw one captured frame (called from the capture thread). v2.1: only one screenshot per [sampleNs] is kept. */
     fun frame(bmp: Bitmap, srcW: Int, srcH: Int) {
         if (!active || ending) return
         val now = System.nanoTime()
-        if (now - lastFrameNs < SAMPLE_NS) return
+        if (now - lastFrameNs < sampleNs) return
         lastFrameNs = now
         try {
             val c = try { surface.lockHardwareCanvas() } catch (e: Throwable) { surface.lockCanvas(null) }
@@ -168,7 +178,7 @@ class Recorder(private val ctx: Context, srcW: Int, srcH: Int) {
     private fun write(s: Sample) {
         var pts = s.origUs - shiftFor(s.origUs)
         if (firstPtsUs < 0) firstPtsUs = pts
-        pts = (pts - firstPtsUs) / SPEEDUP          // v2.1：5 倍縮時（剪接已在實際時間上完成）
+        pts = (pts - firstPtsUs) / speedup          // 縮時（剪接已在實際時間上完成）
         if (pts <= lastPtsUs) pts = lastPtsUs + 1000
         lastPtsUs = pts
         outInfo.set(0, s.data.size, pts, s.flags)
@@ -190,7 +200,7 @@ class Recorder(private val ctx: Context, srcW: Int, srcH: Int) {
         try { if (muxStarted) muxer.stop() } catch (_: Throwable) {}
         try { muxer.release() } catch (_: Throwable) {}
         if (!muxStarted || frames == 0) { file.delete(); BotLog.add("recorder: nothing recorded"); return null }
-        if (!save) { file.delete(); BotLog.add("recorder: attempt lost – video deleted (${lastPtsUs / 1_000_000}s, ${SPEEDUP}x)"); return null }
+        if (!save) { file.delete(); BotLog.add("recorder: attempt lost – video deleted (${lastPtsUs / 1_000_000}s, ${speedup}x)"); return null }
         val base = "MahjongBot_" + (if (tag != null) "${tag}_" else "") + file.name.removePrefix("rec_")
         var name: String? = file.name
         if (Build.VERSION.SDK_INT >= 29) {
@@ -208,7 +218,7 @@ class Recorder(private val ctx: Context, srcW: Int, srcH: Int) {
                 file.delete()
             } catch (e: Throwable) { BotLog.add("recorder: save failed: $e") }
         }
-        BotLog.add("recorder: saved $name (${frames} screenshots, ${lastPtsUs / 1_000_000}s video = ~${lastPtsUs * SPEEDUP / 1_000_000}s real, ${SPEEDUP}x time-lapse)")
+        BotLog.add("recorder: saved $name (${frames} screenshots, ${lastPtsUs / 1_000_000}s video = ~${lastPtsUs * speedup / 1_000_000}s real, ${speedup}x time-lapse)")
         return name
     }
 }
