@@ -28,10 +28,14 @@ object Recognizer {
     private class Cached(val l: Int, val t: Int, val full: Boolean, val v: IntArray, val r: TileBank.Recog)
     private var cache = ArrayList<Cached>()
     private class Pend(val l: Int, val t: Int, val f: Face)
-    private var pending = ArrayList<Pend>()
 
-    /** 長時間執行的保護：線上種類上限（每一種都會讓之後的比對變慢） */
-    private const val MAX_ONLINE = 40
+    /** v2.2 兩張圖庫認不得的完整牌面，距離 ≤ 這個值就當成同一種（見 recognize 的說明） */
+    const val PAIR_SAME = 16f
+    /** 同一群裡任兩張的距離上限 */
+    const val PAIR_MAX = 18f
+    /** v2.2 圖片牌（量不到邊的牌面）單獨出現時，和圖庫最接近的一種距離要超過這個值才建立新種類（實測圖片牌 52~61） */
+    const val NEW_PICTURE_D = 45f
+    private var pending = ArrayList<Pend>()
 
     var classified = 0; private set
     var reused = 0; private set
@@ -66,20 +70,63 @@ object Recognizer {
             val f = t.face ?: continue
             if (t.covered && t.coverUnknown) continue          // 壓在上面的牌看不到：看得到的範圍不可靠
             var r = lookup(t.l, t.t, f, next)
-            if (!t.covered && f.full && r.conf == TileBank.Conf.NONE && TileBank.loaded && TileBank.onlineClasses < MAX_ONLINE) {
-                // 新圖案：同位置上一幀也看過幾乎一樣的完整牌面 → 建立線上種類
+            // v2.2：圖片牌沒有米白色牌面、量不到邊（measured = false），只要和圖庫每一種都差很多（> [NEW_PICTURE_D]）也可以建立
+            if (!t.covered && f.full && (f.measured || r.d1 > NEW_PICTURE_D) && r.conf == TileBank.Conf.NONE && TileBank.loaded) {
+                // 新圖案：同位置上一幀也看過幾乎一樣、而且邊線量測正常的完整牌面 → 建立線上種類
+                // （v2.1：只用量測到的牌面；依幾何推算的牌面可能框錯，不能拿來當新種類的原型）
                 val p = pending.firstOrNull { abs(it.l - t.l) <= 3 && abs(it.t - t.t) <= 3 && TileBank.dist(it.f.v, f.v, null) <= 6f }
                 if (p != null) {
                     val id = TileBank.addOnline(f)
-                    Trace.log("  新牌面（圖庫沒有）：(${t.l},${t.t}) 建立線上種類 ${TileBank.name(id)}，最接近 ${TileBank.name(r.cls)}/%.0f".format(r.d1))
-                    r = TileBank.Recog(id, 0f, r.cls, r.d1, TileBank.Conf.SURE)
-                    next[next.size - 1] = Cached(t.l, t.t, true, f.v, r)
+                    if (id >= 0) {
+                        Trace.log("  新牌面（圖庫沒有）：(${t.l},${t.t}) 建立線上種類 ${TileBank.name(id)}，最接近 ${TileBank.name(r.cls)}/%.0f".format(r.d1))
+                        r = TileBank.Recog(id, 0f, r.cls, r.d1, TileBank.Conf.SURE, listOf(id to 0f) + r.top)
+                        next[next.size - 1] = Cached(t.l, t.t, true, f.v, r)
+                    }
                 } else pendNext.add(Pend(t.l, t.t, f))
             }
             if (r.sure && r.cls >= TileBank.ONLINE_BASE && f.full) TileBank.rememberOnline(r.cls, f)
             rec[i] = r
             if (r.sure) { type[i] = TileBank.canonical(r.cls); guessed[i] = t.covered }
         }
+        // ---- v2.2 像人一樣比對：圖庫認不得的牌，盤面上兩張看起來一樣，就是同一種（遊戲裡同種 = 圖案相同）。
+        // 不需要事先認識這個圖案：活動關卡的圖片牌（涼亭、杯子蛋糕、紫丁香…）第一次出現就能配對。
+        // 門檻 [PAIR_SAME]：標註資料（600 幀、同一幀內完整牌面兩兩比較）同種 91.6% ≤ 14；不同種 19,210 對最小 17.5。
+        if (TileBank.loaded) {
+            // v2.2：遮掉 IQ 緞帶、或邊上被上層牌稍微疊到的可點牌（牌面 ≥ 6 成看得到）也算，比較時只比兩張都看得到的格子
+            val unk = a.tiles.indices.filter { i -> val t = a.tiles[i]; val f = t.face
+                f != null && !t.covered && f.visibleCells >= 0.6f * Face.W * Face.H && rec[i]?.sure != true }
+            fun dm(x: Int, y: Int): Float { val fx = a.tiles[x].face!!; val fy = a.tiles[y].face!!
+                return TileBank.dist(fx.v, fy.v, Face.bothVisible(fx, fy)) }
+            if (unk.size >= 2) {
+                val parent = IntArray(unk.size) { it }
+                fun find(x: Int): Int { var y = x; while (parent[y] != y) y = parent[y]; return y }
+                for (p in unk.indices) for (q in p + 1 until unk.size) {
+                    if (dm(unk[p], unk[q]) <= PAIR_SAME) parent[find(p)] = find(q)
+                }
+                for (g in unk.indices.groupBy { find(it) }.values) {
+                    if (g.size < 2) continue
+                    val members = g.map { unk[it] }
+                    // 群組裡任何兩張都要夠像（避免一串「有點像」連成一群）
+                    if (members.any { x -> members.any { y -> x < y && dm(x, y) > PAIR_MAX } }) continue
+                    // 新種類的原型要用完整牌面（遮掉的格子裡是緞帶或別張牌）
+                    val f0 = members.map { a.tiles[it].face!! }.firstOrNull { it.full } ?: continue
+                    // 已經學過這個圖案（線上種類）就沿用，不重複建立
+                    val known = TileBank.classify(f0).takeIf { it.cls >= TileBank.ONLINE_BASE && it.d1 <= PAIR_SAME }
+                    val id = known?.cls ?: TileBank.addOnline(f0)
+                    if (id < 0) continue
+                    if (known == null) Trace.log("  看起來一樣的新牌：${members.joinToString(" ") { "(${a.tiles[it].l},${a.tiles[it].t})" }} → 新種類 ${TileBank.name(id)}")
+                    for (m in members) {
+                        val rr = TileBank.Recog(id, 0f, rec[m]?.cls ?: -1, rec[m]?.d1 ?: 99f, TileBank.Conf.SURE, listOf(id to 0f) + (rec[m]?.top ?: emptyList()))
+                        rec[m] = rr; type[m] = TileBank.canonical(id)
+                        val t = a.tiles[m]
+                        val k = next.indexOfFirst { it.l == t.l && it.t == t.t }
+                        if (k >= 0) next[k] = Cached(t.l, t.t, t.face!!.full, t.face!!.v, rr)
+                    }
+                }
+            }
+        }
+        // v2.2：IQ 加分牌經遊戲測試「不能」和一般牌消去時，當成另一種（只和加分牌配）
+        if (IqBadge.same == false) for (i in 0 until n) if (a.tiles[i].badge) type[i] = IqBadge.variant(type[i])
         val tray = a.tray.map { s -> lookup(1000 + s.index, 0, s.face, next) }
         cache = next; pending = pendNext
         return RecFrame(a, rec, type, guessed, tray)

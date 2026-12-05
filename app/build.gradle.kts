@@ -10,8 +10,8 @@ android {
         applicationId = "tw.mj.bot"
         minSdk = 30
         targetSdk = 34
-        versionCode = 7
-        versionName = "2.0"
+        versionCode = 9
+        versionName = "2.2"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -23,6 +23,8 @@ android {
     testOptions {
         unitTests.all {
             it.systemProperty("replay", System.getProperty("replay") ?: "")
+            // 工具類測試的參數（-D 加在 gradlew 指令上）：只有有給的才傳進測試 JVM
+            for (k in listOf("bankLogs", "bankOut", "simSessions", "simAttempts", "simDeal", "auditLogs")) System.getProperty(k)?.let { v -> it.systemProperty(k, v) }
             it.maxHeapSize = "2g"
         }
     }

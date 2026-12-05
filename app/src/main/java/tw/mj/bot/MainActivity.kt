@@ -56,7 +56,7 @@ class MainActivity : Activity() {
             setOnClickListener { stopService(Intent(this@MainActivity, CaptureService::class.java)); refresh() }
         })
         root.addView(CheckBox(this).apply {
-            text = "錄影（只錄關卡；過關和手動停止保留，輸掉的那局刪除；存到 影片/Movies/MahjongBot）"
+            text = "錄影（5 倍縮時，每 0.2 秒一張截圖拼成；只錄關卡；過關和手動停止保留，輸掉的那局刪除；存到 影片/Movies/MahjongBot）"
             isChecked = p.getBoolean("record", true)
             setOnCheckedChangeListener { _, c -> p.edit().putBoolean("record", c).apply() }
         })
@@ -64,6 +64,48 @@ class MainActivity : Activity() {
             text = "自動關廣告（只按關閉／Skip／角落 ✕，不點安裝、商店）"
             isChecked = p.getBoolean("adClose", true)
             setOnCheckedChangeListener { _, c -> p.edit().putBoolean("adClose", c).apply() }
+        })
+        root.addView(CheckBox(this).apply {
+            text = "Out of space 時改按免費 Revive（預設不勾：一律按 Restart。勾選後只在有「Free」標籤時按 Revive，確認沒有安全的步時也會故意放滿托盤來使用它；絕不按 Skip this level）"
+            isChecked = p.getBoolean(BotService.REVIVE_KEY, false)
+            setOnCheckedChangeListener { _, c -> p.edit().putBoolean(BotService.REVIVE_KEY, c).apply() }
+        })
+        root.addView(CheckBox(this).apply {
+            text = "過關後自動進下一關（按結果畫面、Daily Victories、首頁的主要按鈕）"
+            isChecked = p.getBoolean("autoNext", true)
+            setOnCheckedChangeListener { _, c -> p.edit().putBoolean("autoNext", c).apply() }
+        })
+        root.addView(CheckBox(this).apply {
+            text = "版面記憶（同一關重開後記住被蓋住的牌在哪，用來挑步）"
+            isChecked = p.getBoolean("memory", true)
+            setOnCheckedChangeListener { _, c -> p.edit().putBoolean("memory", c).apply() }
+        })
+        root.addView(Button(this).apply {
+            // v2.1：學到的新牌（圖庫沒有的圖案）會存檔沿用；學錯時可以清掉重學
+            text = "清除學到的新牌（目前 ${TileBank.onlineClasses} 種）"
+            setOnClickListener {
+                TileBank.resetOnline()
+                java.io.File(filesDir, BotService.LEARNED_FILE).delete()
+                text = "清除學到的新牌（目前 0 種）"
+                Toast.makeText(this@MainActivity, "已清除；之後遇到圖庫沒有的牌會重新學", Toast.LENGTH_SHORT).show()
+            }
+        })
+        // v2.2：IQ 加分牌（右上角藍色緞帶）是否能和一般的同種牌消去：bot 第一次遇到會自動測試並記住
+        IqBadge.fromPref(p.getInt(IqBadge.PREF_KEY, 0))
+        val iqText = TextView(this).apply { text = "IQ 加分牌：" + IqBadge.describe() }
+        root.addView(iqText)
+        root.addView(Button(this).apply {
+            text = "重新測試 IQ 加分牌"
+            setOnClickListener {
+                p.edit().putInt(IqBadge.PREF_KEY, 0).putInt(IqBadge.PREF_KEY + "Fails", 0).apply()
+                IqBadge.same = null
+                iqText.text = "IQ 加分牌：" + IqBadge.describe()
+                Toast.makeText(this@MainActivity, "下次遇到加分牌會再測一次", Toast.LENGTH_SHORT).show()
+            }
+        })
+        root.addView(TextView(this).apply {
+            text = "圖庫不寫死：遇到新圖案會自動學並存檔。要整批更新圖庫，把重建的 tiles.bin 放到\n" +
+                (getExternalFilesDir(null)?.path ?: "Android/data/tw.mj.bot/files") + "\n（重新開啟無障礙服務後生效）"
         })
         root.addView(Button(this).apply {
             text = "匯出並分享 log"
@@ -88,7 +130,8 @@ class MainActivity : Activity() {
                 Toast.makeText(this@MainActivity, "已清除", Toast.LENGTH_SHORT).show()
             }
         })
-        setContentView(root)
+        // v2.2：設定項目變多，小螢幕下方的項目會被擋住 → 整頁可以捲動
+        setContentView(android.widget.ScrollView(this).apply { isFillViewport = true; addView(root) })
     }
 
     override fun onResume() { super.onResume(); refresh() }

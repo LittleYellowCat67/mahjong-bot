@@ -29,20 +29,30 @@ import kotlin.math.min
 object TileBank {
     const val SURE_D = 18f
     const val SURE_MARGIN = 6f
+    /** v2.2：遮掉部分格子的牌面（見 recog）最多到這個距離仍可算確定 */
+    const val PARTIAL_SURE_D = 22f
     /** 超過這個距離就不像任何已知牌（新牌面、或兩張牌疊在一起的錯誤裁切） */
     const val NONE_D = 30f
     /** 線上種類：新樣本與原型的距離 */
     private const val ONLINE_JOIN = 8f
     private const val ONLINE_MAX_SAMPLES = 6
     const val ONLINE_BASE = 100
+    /** 線上種類上限（長時間執行保護；每關重設） */
+    const val MAX_ONLINE = 40
 
     private const val CW = Face.W / 2
     private const val CH = Face.H / 2
 
     enum class Conf { SURE, WEAK, NONE }
 
-    class Recog(val cls: Int, val d1: Float, val second: Int, val d2: Float, val conf: Conf) {
+    class Recog(
+        val cls: Int, val d1: Float, val second: Int, val d2: Float, val conf: Conf,
+        /** 最接近的幾個種類與距離（含 cls 本身，已套用別名），給「最後手段」判斷可能性用 */
+        val top: List<Pair<Int, Float>> = emptyList()
+    ) {
         val sure: Boolean get() = conf == Conf.SURE
+        /** 到種類 [c] 的距離；不在前幾名時回傳無限大 */
+        fun distTo(c: Int): Float = top.firstOrNull { it.first == c }?.second ?: Float.MAX_VALUE
         override fun toString() = "#$cls/%.0f".format(d1) + if (conf != Conf.SURE) "?" else ""
     }
 
@@ -70,6 +80,7 @@ object TileBank {
 
     fun name(cls: Int): String = when {
         cls < 0 -> "?"
+        cls >= IqBadge.VARIANT_BASE -> name(cls - IqBadge.VARIANT_BASE) + "+IQ"
         cls < names.size -> names[cls]
         else -> "N${cls - ONLINE_BASE}"
     }
@@ -98,7 +109,7 @@ object TileBank {
     }
 
     @Synchronized
-    fun resetOnline() { online.clear(); onlineProto.clear(); alias.clear(); nextOnline = ONLINE_BASE }
+    fun resetOnline() { online.clear(); onlineProto.clear(); alias.clear(); nextOnline = ONLINE_BASE; onlineDirty = true }
 
     /** 兩張牌面的距離：只比內部（去掉最外一圈），±1 格對齊取最小；有 vis 時只比看得到的格子。 */
     fun dist(a: IntArray, b: IntArray, vis: BooleanArray?): Float {
@@ -134,12 +145,39 @@ object TileBank {
     /**
      * 辨識一張牌面。粗比對（12×15、不對齊）挑出最可能的幾種，再對這些種類的樣本做完整比對；
      * 確定與否由完整比對的距離和與次佳種類的差距決定。
+     *
+     * v2.1：先只用內建圖庫判斷；內建圖庫已經「確定」時，線上種類不參與。log 083726 中一張 9 筒因裁切錯誤被
+     * 學成線上種類 N0，之後每一張正常的 9 筒都「最接近 N0」，再也配不到托盤裡的 9 筒。
      */
     @Synchronized
     fun classify(f: Face): Recog {
-        val all = if (online.isEmpty()) tpls else tpls + online
-        if (all.isEmpty()) return Recog(-1, Float.MAX_VALUE, -1, Float.MAX_VALUE, Conf.NONE)
+        if (tpls.isEmpty() && online.isEmpty()) return Recog(-1, Float.MAX_VALUE, -1, Float.MAX_VALUE, Conf.NONE)
         if (f.vis != null && f.visibleCells < 0.2f * Face.W * Face.H) return Recog(-1, Float.MAX_VALUE, -1, Float.MAX_VALUE, Conf.NONE)
+        val bank = recog(f, rank(f, tpls))
+        if (bank.sure || online.isEmpty()) return bank
+        return recog(f, rank(f, tpls + online))
+    }
+
+    private fun recog(f: Face, r: List<Pair<Int, Float>>): Recog {
+        if (r.isEmpty()) return Recog(-1, Float.MAX_VALUE, -1, Float.MAX_VALUE, Conf.NONE)
+        val (c1, d1) = r[0]
+        val second = r.getOrNull(1)
+        val d2 = second?.second ?: Float.MAX_VALUE
+        val conf = when {
+            d1 <= SURE_D && d2 - d1 >= SURE_MARGIN -> Conf.SURE
+            // v2.2：遮掉一部分的牌面（IQ 緞帶、被隔壁高層牌疊到的邊）殘留一點陰影，距離會比完整牌面高一些；
+            // 只要明顯比其他所有種類都接近（第二名至少是兩倍、差 16 以上）也算確定。
+            // （同一套圖庫裡最像的兩種牌彼此距離 17.5：被弄髒的牌若和兩種都差不多，第二名不會是兩倍，仍是不確定）
+            f.vis != null && d1 <= PARTIAL_SURE_D && d2 >= 2f * d1 && d2 - d1 >= 16f -> Conf.SURE
+            d1 <= NONE_D -> Conf.WEAK
+            else -> Conf.NONE
+        }
+        return Recog(c1, d1, second?.first ?: -1, d2, conf, r.take(4))
+    }
+
+    /** 依距離排序的 (種類, 距離)；種類已套用別名。 */
+    private fun rank(f: Face, all: List<Tpl>): List<Pair<Int, Float>> {
+        if (all.isEmpty()) return emptyList()
         val (c, cv) = coarseOf(f)
         val coarseBest = HashMap<Int, Float>()
         for (t in all) {
@@ -163,25 +201,32 @@ object TileBank {
             val d = dist(f.v, t.v, f.vis)
             if (d < (per[k] ?: Float.MAX_VALUE)) per[k] = d
         }
-        val r = per.entries.sortedBy { it.value }
-        val b1 = r[0]; val b2 = r.getOrNull(1)
-        val d2 = b2?.value ?: Float.MAX_VALUE
-        val conf = when {
-            b1.value <= SURE_D && d2 - b1.value >= SURE_MARGIN -> Conf.SURE
-            b1.value <= NONE_D -> Conf.WEAK
-            else -> Conf.NONE
-        }
-        return Recog(b1.key, b1.value, b2?.key ?: -1, d2, conf)
+        return per.entries.sortedBy { it.value }.map { it.key to it.value }
     }
 
     /** 建立線上種類（只能用完整、穩定的牌面），回傳新編號。 */
     @Synchronized
     fun addOnline(f: Face): Int {
         require(f.full)
+        if (onlineProto.size >= MAX_ONLINE && !evictOnline()) return -1
         val id = nextOnline++
         onlineProto[id] = f.v
         online.add(Tpl(id, f.v))
+        onlineDirty = true
         return id
+    }
+
+    /**
+     * 線上種類滿了（[MAX_ONLINE]）時騰出一格：丟掉「沒有被遊戲確認、樣本最少、最早建立」的那一種，
+     * 讓之後出現的新圖案仍然學得到（種類會保留到下次執行，不能讓一次誤建的種類永遠佔位）。
+     */
+    @Synchronized
+    fun evictOnline(): Boolean {
+        val victim = onlineProto.keys.filter { id -> alias[id] == null && alias.values.none { it == id } }
+            .minWithOrNull(compareBy<Int>({ id -> online.count { it.cls == id } }, { it })) ?: return false
+        onlineProto.remove(victim); online.removeAll { it.cls == victim }
+        onlineDirty = true
+        return true
     }
 
     /** 線上種類收集互補樣本：只有和「原型」很接近才加入，避免串接。 */
@@ -190,7 +235,7 @@ object TileBank {
         val proto = onlineProto[cls] ?: return
         if (!f.full) return
         if (online.count { it.cls == cls } >= ONLINE_MAX_SAMPLES) return
-        if (dist(f.v, proto, null) <= ONLINE_JOIN && online.filter { it.cls == cls }.all { dist(f.v, it.v, null) > 2f }) online.add(Tpl(cls, f.v))
+        if (dist(f.v, proto, null) <= ONLINE_JOIN && online.filter { it.cls == cls }.all { dist(f.v, it.v, null) > 2f }) { online.add(Tpl(cls, f.v)); onlineDirty = true }
     }
 
     /** 遊戲確認 [a] 與 [b] 是同一種（放入托盤後被一起消掉）。只接受「線上種類 → 其他種類」。 */
@@ -204,6 +249,7 @@ object TileBank {
             else -> return false          // 兩個內建種類：圖庫已人工核對，不因單次回饋合併
         }
         alias[from] = to
+        onlineDirty = true
         return true
     }
 
@@ -215,5 +261,66 @@ object TileBank {
         for (t in tpls) if (seen.add(t.cls)) out.add(name(t.cls) to t.v)
         for (t in online) if (seen.add(t.cls)) out.add((name(t.cls) + (alias[t.cls]?.let { "=" + name(canonical(it)) } ?: "")) to t.v)
         return out
+    }
+
+    // ---- v2.1：學到的新牌要保留（使用者 12/04：「圖庫不要寫死，你不知道之後會不會有新的東西」）
+    // 內建圖庫（assets/tiles.bin，或使用者放的覆蓋檔）之外，執行中遇到圖庫沒有的新圖案會建立線上種類；
+    // 這些種類（原型、補充樣本、遊戲確認的別名）存到 App 的檔案，下次重開、換關、重新啟動都沿用。
+
+    /** 線上種類有沒有尚未存檔的變更 */
+    @Volatile var onlineDirty = false
+
+    /**
+     * 存學到的種類：MJOL v1 | 牌面尺寸 | 下一個編號 | 種類數 | (編號, 別名的「名稱」或空字串, 樣本數, 樣本…)。
+     * 別名存名稱而不是編號：換了圖庫檔（種類編號可能不同）仍對得上；對不上的別名讀檔時丟掉。
+     */
+    @Synchronized
+    fun saveOnline(out: java.io.OutputStream) {
+        val d = java.io.DataOutputStream(out.buffered())
+        d.write("MJOL".toByteArray()); d.writeInt(1); d.writeInt(Face.W); d.writeInt(Face.H)
+        d.writeInt(nextOnline)
+        val ids = onlineProto.keys.sorted()
+        d.writeInt(ids.size)
+        for (id in ids) {
+            d.writeInt(id); d.writeUTF(alias[id]?.let { name(it) } ?: "")
+            val samples = listOf(onlineProto[id]!!) + online.filter { it.cls == id && it.v !== onlineProto[id] }.map { it.v }
+            d.writeInt(samples.size)
+            for (v in samples) for (x in v) d.writeByte(x)
+        }
+        // 內建種類之間不會有別名；線上種類 → 內建種類的別名已隨各種類寫入
+        d.flush()
+        onlineDirty = false
+    }
+
+    /** 讀回學到的種類（取代目前的線上種類）。回傳種類數；格式不符時不變動並丟出例外。 */
+    @Synchronized
+    fun loadOnline(ins: java.io.InputStream): Int {
+        val d = java.io.DataInputStream(ins.buffered())
+        val magic = ByteArray(4); d.readFully(magic)
+        require(String(magic) == "MJOL") { "learned: bad magic" }
+        require(d.readInt() == 1) { "learned: version" }
+        require(d.readInt() == Face.W && d.readInt() == Face.H) { "learned: face size" }
+        val next = d.readInt()
+        val n = d.readInt()
+        val protos = HashMap<Int, IntArray>(); val tps = ArrayList<Tpl>(); val al = HashMap<Int, Int>()
+        repeat(n) {
+            val id = d.readInt(); val toName = d.readUTF(); val k = d.readInt()
+            val to = when {
+                toName.isEmpty() -> -1
+                toName.startsWith("N") && toName.drop(1).toIntOrNull() != null -> ONLINE_BASE + toName.drop(1).toInt()
+                else -> names.indexOf(toName)
+            }
+            repeat(k) { j ->
+                val v = IntArray(Face.W * Face.H * 3) { d.readUnsignedByte() }
+                if (j == 0) protos[id] = v
+                tps.add(Tpl(id, v))
+            }
+            if (to >= 0) al[id] = to
+        }
+        online.clear(); onlineProto.clear(); alias.clear()
+        online.addAll(tps); onlineProto.putAll(protos); alias.putAll(al)
+        nextOnline = maxOf(next, (protos.keys.maxOrNull() ?: (ONLINE_BASE - 1)) + 1)
+        onlineDirty = false
+        return protos.size
     }
 }
