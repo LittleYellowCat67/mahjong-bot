@@ -74,7 +74,11 @@ object AdX {
     fun find(img: Img, regions: List<IntArray> = corners(img.w, img.h), avoid: List<Pair<Int, Int>> = emptyList(), log: StringBuilder? = null): Hit? {
         val s = img.w / 1080f
         val radii = intArrayOf(11, 15, 20, 26, 33, 42).map { max(6, (it * s).roundToInt()) }
-        val step = max(2, (3 * s).roundToInt())
+        // v2.8（12/06 17:34 AppLovin「Top Lords」結束畫面）：X 的筆畫只有 2～3 px 粗、中心在 (667,110)，評分只在
+        // x=667 那一格成立（差 1 px 就落到筆畫外）。舊版每 2 px 一格（x 都是偶數）→ 永遠找不到，只能等返回鍵。
+        // 改成逐像素搜尋（約多 3～4 倍時間，720 寬仍在數十 ms 內；只在廣告中執行）。
+        // 曾試過「筆畫取 3×3 鄰域極值」：會把中文字（廣、告、關）和 Google Play 字樣當成 X，所以不用。
+        val step = 1
         val near = (45 * s).toInt()
         var best: Hit? = null
         for (rg in regions) {
@@ -101,6 +105,31 @@ object AdX {
         log?.append("adX: ${best?.let { "x=${it.x} y=${it.y} r=${it.r} score=%.0f contrast=${it.contrast}".format(it.score) } ?: "none"}\n")
         return best?.takeIf { it.score >= 50f }
     }
+
+    // ---------------------------------------------------------------------------------------------------------
+    // v2.8：受保護的廣告視窗（FLAG_SECURE）在螢幕擷取裡是全黑的。12/06 17:42 和 18:01 的 Meta（Facebook Audience
+    // Network）廣告：活動事件已經說「遊戲在前景」，截圖卻一直是黑的（只看得到我們自己的懸浮面板和控制列），
+    // bot 當成「非關卡畫面」等了 4～5 分鐘。遊戲自己的畫面（關卡、首頁、結果、彈窗）中間從來不是全黑。
+
+    /** 畫面中段（高 20%～85%，避開上方資訊面板與下方控制列）幾乎全黑 → 受保護的視窗（廣告）蓋在上面 */
+    fun blackout(img: Img): Boolean {
+        val y0 = (img.h * 0.20f).toInt(); val y1 = (img.h * 0.85f).toInt()
+        val sy = max(2, img.h / 200); val sx = max(2, img.w / 90)
+        var n = 0; var dark = 0
+        var y = y0
+        while (y < y1) {
+            var x = sx / 2
+            while (x < img.w) { n++; if (lum(img.c(x, y)) < 16) dark++; x += sx }
+            y += sy
+        }
+        return n > 0 && dark >= n * 0.985f
+    }
+
+    /**
+     * Meta 廣告的「Close Ad」位置（兩段 log 的節點都是 [612,81][720,135]，720×1600）：畫面全黑、節點也讀不到時盲點這裡。
+     * 遊戲關卡畫面的同一位置是右上角的選單鈕（只會打開選單，不會造成損失）。
+     */
+    fun blindClose(w: Int, h: Int): Pair<Int, Int> = (w * 666 / 720) to (h * 108 / 1600)
 
     // ---------------------------------------------------------------------------------------------------------
     // v2.6：「▶|」跳過圖示（AppLovin 左上角圓形「▶|」、「▶| Google Play」膠囊、Unity「開啟商店 ▶|」）。

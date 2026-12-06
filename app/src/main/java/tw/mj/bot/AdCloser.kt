@@ -30,6 +30,16 @@ import android.view.accessibility.AccessibilityWindowInfo
  *    角落按鈕的像素範圍依寬度換算（JellyBot 是 1080 寬的手機，720 寬時 50 px 的下限會漏掉 44 px 的圖示）。
  *  - 讀節點時跳過系統介面（使用者拉下通知欄時，舊版把通知欄當成廣告來讀）。
  *  - 商店一直退不回遊戲、廣告 100 秒以上都關不掉時，要求 bot 重新開啟遊戲（[RELAUNCH]、[RELAUNCH_HARD]），不再自己停止。
+ *
+ * v2.8（12/06 log 180549）：
+ *  - Meta 廣告「Close Ad」被包在一條寬的可點橫列裡（[108,81][720,135]）→ 舊版當成安裝橫幅不點（17:41:58 起）。
+ *    明確標示 Close / Close Ad / 關閉 而且本身是小的可點節點：只要沒有安裝／購買字樣就點（點的位置在它自己裡面，
+ *    觸控會先給最裡層的可點節點）。
+ *  - Meta 廣告的視窗屬於 com.facebook.katana（或在遊戲套件裡、卻蓋在最上面）：舊版只讀「前景套件」的視窗，
+ *    活動事件一說「遊戲在前景」就讀遊戲自己的視窗（沒有文字）→ 當成廣告結束。現在讀最上層的應用程式視窗（任何套件）；
+ *    別的 App 的視窗蓋在遊戲上面也算廣告。
+ *  - 受保護的廣告視窗截圖全黑（[AdX.blackout]）：bot 看到全黑就交給這裡（[noteBlackout]）；節點讀不到時盲點
+ *    Meta 的關閉位置（[AdX.blindClose]），再來返回鍵（8 秒後），45 秒仍全黑就重開遊戲。
  */
 class AdCloser(private val svc: AccessibilityService) {
     // ---- foreground activity tracking (fed by TYPE_WINDOW_STATE_CHANGED)
@@ -63,6 +73,8 @@ class AdCloser(private val svc: AccessibilityService) {
         private val STORE_LBL = Regex("(?i)(google ?play|app ?store|play ?store|開啟商店|开启商店|商店)")
         private val BAD = Regex("(?i)(install|download|get it|buy|purchase|\\bopen\\b|learn more|visit|shop|play now|subscribe|安裝|安装|下載|下载|購買|购买|立即|前往|\\$|NT\\$|price|免費下載|google ?play|app ?store|play ?store|商店|应用商店)")
         private const val SYSTEMUI = "com.android.systemui"
+        /** v2.8：會把廣告畫在自己的視窗、蓋在遊戲上面的套件（只認這些，避免把手機的遊戲助手之類的浮動視窗當成廣告） */
+        private val AD_HOST = Regex("(?i)(facebook|katana|applovin|unity3d|vungle|liftoff|mbridge|mintegral|pangle|bytedance|moloco|ironsource|inmobi|chartboost|\\.ads?\\.|com\\.google\\.android\\.gms)")
         /** v2.6：移出迴圈（舊版每個節點都重新編譯一次，每 0.8 秒最多 300 個節點） */
         private val AD_ID = Regex("close|skip|call.?to.?action|cta|ad_?choice|privacy")
         private val AD_LABEL = Regex("(?i)^(close( ad| button)?|skip( ad)?|關閉|跳過)$")
@@ -108,7 +120,14 @@ class AdCloser(private val svc: AccessibilityService) {
     enum class Ctx { NONE, AD, STORE }
     private var textCheckAt = 0L; private var textOver = false; private var textLogAt = 0L
 
+    /** v2.8：截圖全黑（受保護的廣告視窗）的有效期限；bot 或 [step] 每看到一次全黑就延長 */
+    @Volatile private var blackUntil = 0L
+    @Volatile var blackSince = 0L; private set
+    fun noteBlackout(now: Long) { if (now > blackUntil) blackSince = now; blackUntil = now + 2500 }
+    fun blackoutActive(now: Long) = now < blackUntil
+
     fun context(now: Long): Ctx {
+        if (now < blackUntil && fgPkg !in STORES && !isHome(fgPkg)) return Ctx.AD
         if (fgPkg in STORES && (prevFgPkg == gamePkg || now - lastAdSeen < 180_000)) return Ctx.STORE
         if (AD_CLASS.containsMatchIn(fgCls) && fgCls != gameCls) return Ctx.AD
         // another activity inside the game's package that isn't the game itself (an ad SDK we don't know by name)
@@ -117,7 +136,7 @@ class AdCloser(private val svc: AccessibilityService) {
         // activity flipped back to GGISplash within 0.4 s each time). The game's own Unity window has no text nodes at
         // all; visible text in the game's window = an ad drawn over it. Checked at most every 0.8 s.
         if (fgPkg == gamePkg && fgPkg.isNotEmpty()) {
-            if (now - textCheckAt > 800) { textCheckAt = now; textOver = (adSurfaceShowing() == true) }
+            if (now - textCheckAt > 800) { textCheckAt = now; textOver = (adSurfaceShowing() == true) || foreignOnTop() }
             if (textOver) { if (now - textLogAt > 5000) { textLogAt = now; BotLog.add("AD: text on top of the game's window -> treating it as an ad") }; return Ctx.AD }
         }
         return Ctx.NONE
@@ -170,6 +189,9 @@ class AdCloser(private val svc: AccessibilityService) {
     }
     private fun ban(k: String, now: Long) { spots[k] = Spot(99, now) }
 
+    /** v2.8：這一步的截圖是全黑；盲點的次數（每段廣告） */
+    private var blackNow = false
+    private var blindTaps = 0
     private var dumps = 0
     private var lastTreeSig = 0
     private var frames = 0
@@ -181,7 +203,7 @@ class AdCloser(private val svc: AccessibilityService) {
         if (episodeStart == 0L) return
         BotLog.add("AD episode over after ${(System.currentTimeMillis() - episodeStart) / 1000}s ($why), $actions actions")
         episodeStart = 0; rewarded = false; badSpots.clear(); spots.clear(); dumps = 0; lastTreeSig = 0; frames = 0; actions = 0
-        storeBacks = 0; backs = 0; relaunches = 0; lastWasTap = false
+        storeBacks = 0; backs = 0; relaunches = 0; lastWasTap = false; blindTaps = 0
     }
 
     /**
@@ -202,6 +224,9 @@ class AdCloser(private val svc: AccessibilityService) {
         }
         val age = now - episodeStart
         if (ctx == Ctx.STORE) return storeStep(now)
+        // v2.8：截圖全黑 → 受保護的廣告視窗還在（活動事件可能已經說「遊戲在前景」）
+        blackNow = img != null && AdX.blackout(img)
+        if (blackNow) noteBlackout(now)
         storeBacks = 0
         // v2.6：會自動隱藏的跳過鈕要第一時間點：沒有動作時每 0.6 秒看一次（舊版 1.2 秒），點過之後等 1.3 秒看結果
         if (now - lastAction < (if (lastWasTap) 1300L else 600L)) return 200
@@ -249,6 +274,19 @@ class AdCloser(private val svc: AccessibilityService) {
                         (skipOk && words.any { SKIP_TXT.matches(it) || SKIP_GLYPH.containsMatchIn(it) }))
             }
             if (hit != null && click(hit.first, tap, sb, "node '${hit.second}'", root, now, 'n', 4)) { lastNote = "廣告：按關閉（${hit.second.take(20)}）"; return 1300 }
+        }
+        // 2c) v2.8：畫面全黑、節點也沒找到關閉鈕 → 盲點 Meta 的「Close Ad」位置（每 20 秒最多 2 次，間隔 4 秒）
+        if (blackNow && now - blackSince > 1500) {
+            val (bx, by) = AdX.blindClose(screenW(), screenH())
+            val k = key('b', bx, by)
+            if (ready(k, now, 2, 4000) && blindTaps < 6) {
+                val n = bump(k, now); blindTaps++
+                val ok = tap(bx, by)
+                noteTap(bx, by, now, storeSkip = false, k = k)
+                sb.append("AD: screen is black (protected ad window, ${(now - blackSince) / 1000}s) and no close node -> blind tap at Meta's Close Ad spot ($bx,$by) try $n${if (!ok) " (gesture not delivered)" else ""}\n")
+                lastNote = "廣告畫面全黑：點右上角關閉位置"
+                return 1300
+            }
         }
         // 2a) v2.22 (user 16:01: the button hides again if it is not tapped at once; it does not always open the store,
         // and even then nothing gets installed -> tap it right away). Unity "Skip 開啟商店", AppLovin "▶| Google Play".
@@ -330,15 +368,17 @@ class AdCloser(private val svc: AccessibilityService) {
             }
         }
         // 4) system BACK once the ad has run long enough (many ads accept it after their countdown)
-        if (age > (if (rewarded) 35_000 else 20_000) && now - lastBack > 8000 && now >= graceUntil) {
+        val backAfter = if (blackNow) 8_000L else if (rewarded) 35_000L else 20_000L
+        if (age > backAfter && now - lastBack > 8000 && now >= graceUntil) {
             lastBack = now; backs++; actions++
-            sb.append("AD: no close control found -> BACK #$backs\n")
+            sb.append("AD: no close control found${if (blackNow) " (screen black)" else ""} -> BACK #$backs\n")
             svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
             lastNote = "廣告：按返回鍵"
             return 1300
         }
         // 5) v2.6：100 秒以上、返回鍵也試過 3 次都沒用 → 重新開啟遊戲（關掉卡住的廣告畫面）。每段廣告最多 2 次。
-        if (age > 100_000L * (relaunches + 1) && backs >= 3 && relaunches < 2 && now >= graceUntil) {
+        val blackLong = blackNow && now - blackSince > 45_000L * (relaunches + 1) && backs >= 2
+        if ((blackLong || (age > 100_000L * (relaunches + 1) && backs >= 3)) && relaunches < 2 && now >= graceUntil) {
             relaunches++
             sb.append("AD: ${age / 1000}s and nothing closes it -> restart the game's screens (#$relaunches)\n")
             lastNote = "廣告關不掉：重新開啟遊戲"
@@ -449,7 +489,7 @@ class AdCloser(private val svc: AccessibilityService) {
      * v1.73: the wide clickable element (banner, CTA strip) or install/buy-labelled node containing (x, y), if any.
      * v2.6：[except] = 要點的控制項本身（和它可點的父節點）不算（寬一點的「Skip」按鈕不會被當成橫幅）。
      */
-    private fun ctaAt(root: AccessibilityNodeInfo, x: Int, y: Int, except: List<AccessibilityNodeInfo> = emptyList()): String? {
+    private fun ctaAt(root: AccessibilityNodeInfo, x: Int, y: Int, except: List<AccessibilityNodeInfo> = emptyList(), labelsOnly: Boolean = false): String? {
         val q = ArrayDeque<AccessibilityNodeInfo>(); q += root; var seen = 0
         val r = Rect(); val sw = screenW(); val area = sw.toLong() * screenH()
         while (q.isNotEmpty() && seen < 1500) {
@@ -461,7 +501,7 @@ class AdCloser(private val svc: AccessibilityService) {
             val l = label(n)
             if (BAD.containsMatchIn(l)) return "'$l' $r"
             val full = r.width().toLong() * r.height() > area / 2
-            if (n.isClickable && !full && r.width() > sw / 4) return "a wide clickable ${n.className?.toString()?.substringAfterLast('.')} $r"
+            if (!labelsOnly && n.isClickable && !full && r.width() > sw / 4) return "a wide clickable ${n.className?.toString()?.substringAfterLast('.')} $r"
         }
         return null
     }
@@ -475,17 +515,47 @@ class AdCloser(private val svc: AccessibilityService) {
     private fun rootOfApp(): AccessibilityNodeInfo? {
         val own = svc.packageName
         try {
-            // 上層的視窗先（廣告畫面蓋在遊戲畫面上時，兩個都是遊戲套件的應用程式視窗）
+            // 上層的視窗先（廣告畫面蓋在遊戲畫面上時，兩個都是遊戲套件的應用程式視窗）。
+            // v2.8：前景套件或廣告套件（[AD_HOST]）— Meta 廣告的視窗屬於 com.facebook.katana，活動事件卻說遊戲在前景（12/06 18:01）
             for (w in svc.windows.sortedByDescending { it.layer }) {
                 if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
                 val r = w.root ?: continue
-                if (r.packageName?.toString() == fgPkg) return r
+                val p = r.packageName?.toString() ?: continue
+                if (p == own || p == SYSTEMUI) continue
+                if (p == fgPkg || AD_HOST.containsMatchIn(p)) return r
             }
         } catch (_: Throwable) {}
         val r = try { svc.rootInActiveWindow } catch (_: Throwable) { null } ?: return null
         val p = r.packageName?.toString()
         return if (p == own || p == SYSTEMUI) null else r
     }
+
+    /**
+     * v2.8：最上層的應用程式視窗屬於廣告套件（[AD_HOST]，例如 Meta 的 com.facebook.katana），而且蓋住大半個畫面
+     * → 廣告蓋在遊戲上面。使用者自己切到別的 App 時，活動事件會說前景是那個 App，不會走到這裡；不認得的套件不算
+     * （受保護的廣告另外由「截圖全黑」處理）。
+     */
+    private var foreignLogAt = 0L
+    private fun foreignOnTop(): Boolean = try {
+        val own = svc.packageName
+        var res = false
+        for (w in svc.windows.sortedByDescending { it.layer }) {
+            if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+            val r = w.root ?: continue
+            val p = r.packageName?.toString() ?: continue
+            if (p == own || p == SYSTEMUI) continue
+            if (p != gamePkg && !isHomeOrStore(p) && AD_HOST.containsMatchIn(p)) {
+                val b = Rect(); w.getBoundsInScreen(b)
+                if (b.width().toLong() * b.height() > screenW().toLong() * screenH() / 2) {
+                    val t = System.currentTimeMillis()
+                    if (t - foreignLogAt > 5000) { foreignLogAt = t; BotLog.add("AD: window of $p is on top of the game -> treating it as an ad") }
+                    res = true
+                }
+            }
+            break
+        }
+        res
+    } catch (_: Throwable) { false }
 
     /** 通知欄／快速設定拉下來了（系統介面是目前互動中的視窗，而且蓋住大半個畫面） */
     private fun systemUiOnTop(): Boolean = try {
@@ -542,8 +612,11 @@ class AdCloser(private val svc: AccessibilityService) {
         val t = (spots[k]?.tries ?: 0) + 1
         val (x, y) = tapPointFor(r.left, r.top, r.right, r.bottom, t, screenW())
         // v1.79: a tap inside an install banner / CTA strip (or a big clickable parent) is the ad itself -> never tap there
-        val cta = if (root != null) ctaAt(root, x, y, listOfNotNull(n, c)) else null
-        if (cta != null || (c != null && c.isClickable && !small(cr))) {
+        // v2.8：明確寫著 Close / 關閉、本身是小的可點節點 → 只檢查安裝／購買字樣，不管外面包著的寬橫列
+        // （Meta「Close Ad」[612,81][720,135] 在可點的 [108,81][720,135] 裡；觸控先給最裡層的可點節點）
+        val trusted = n.isClickable && small(r) && label(n).split('|').filter { !it.startsWith("id=") }.any { CLOSE_TXT.matches(it) }
+        val cta = if (root != null) ctaAt(root, x, y, listOfNotNull(n, c), labelsOnly = trusted) else null
+        if (cta != null || (!trusted && c != null && c.isClickable && !small(cr))) {
             ban(k, now)
             sb.append("AD: $what at $r lies inside ${cta ?: "a big clickable area $cr"} -> not tapping\n")
             return false

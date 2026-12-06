@@ -114,10 +114,14 @@ object Recognizer {
                     // 群組裡任何兩張都要夠像（避免一串「有點像」連成一群）
                     if (members.any { x -> members.any { y -> x < y && dm(x, y) > PAIR_MAX } }) continue
                     // 新種類的原型要用完整牌面（遮掉的格子裡是緞帶或別張牌）
-                    val f0 = members.map { a.tiles[it].face!! }.firstOrNull { it.full } ?: continue
+                    // v2.8（使用者 12/06 截圖：收尾剩兩張衣櫃圖片牌，兩張的牌面都被「右側有疊上來的牌」的判斷遮掉一條
+                    // ——其實是衣櫃本身的直線——沒有完整牌面 → 不建立種類 → 規劃器一直重新辨識）：沒有完整牌面時，
+                    // 用看得到最多（≥ 8 成）的那一張當原型。線上種類只在這一關暫用，遊戲確認（兩張一起消掉）前不存檔。
+                    val f0 = members.map { a.tiles[it].face!! }.let { fs -> fs.firstOrNull { it.full }
+                        ?: fs.filter { it.visibleCells >= 0.8f * Face.W * Face.H }.maxByOrNull { it.visibleCells } } ?: continue
                     // 已經學過這個圖案（線上種類）就沿用，不重複建立
                     val known = TileBank.classify(f0).takeIf { it.cls >= TileBank.ONLINE_BASE && it.d1 <= PAIR_SAME }
-                    val id = known?.cls ?: TileBank.addOnline(f0)
+                    val id = known?.cls ?: TileBank.addOnline(if (f0.full) f0 else Face(f0.v, null))
                     if (id < 0) continue
                     if (known == null) Trace.log("  看起來一樣的新牌：${members.joinToString(" ") { "(${a.tiles[it].l},${a.tiles[it].t})" }} → 新種類 ${TileBank.name(id)}")
                     for (m in members) {

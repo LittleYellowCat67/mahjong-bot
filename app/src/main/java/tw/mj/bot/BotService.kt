@@ -625,10 +625,32 @@ class BotService : AccessibilityService() {
         // vivo 等手機可能擋「從背景開啟畫面」：回桌面、用手勢點遊戲圖示
         performGlobalAction(GLOBAL_ACTION_HOME)
         if (!nap(1500, gen)) return sent
-        Logger.log("  啟動 Intent ${if (sent) "送出了但前景是 ${ads.fgPkg}" else "送不出去"} → 回桌面點圖示：${clickLauncherIcon(pkg)}")
+        // v2.8（12/06 17:46:53「桌面第一頁找不到 Vita Mahjong」）：在桌面上再送一次啟動 Intent（vivo 擋的是「從背景開啟」，
+        // 桌面在前景時常常就放行）；還不行再翻頁找圖示（最多 4 頁）
+        try {
+            packageManager.getLaunchIntentForPackage(pkg)?.let { i -> i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED); startActivity(i) }
+        } catch (t: Throwable) { Logger.log("  桌面上再送啟動 Intent 失敗：$t") }
+        if (!nap(2500, gen)) return sent
+        if (ads.fgPkg == pkg) { Logger.log("  遊戲已回到前景（在桌面上再送一次啟動 Intent）"); return true }
+        val (rw, rh) = screenReal
+        var res = clickLauncherIcon(pkg)
+        var page = 0
+        while (res.startsWith("找不到") && page < 4) {
+            page++
+            swipe(rw * 0.85f, rh * 0.5f, rw * 0.15f, rh * 0.5f)      // 下一頁
+            if (!nap(900, gen)) return sent
+            res = clickLauncherIcon(pkg)
+        }
+        Logger.log("  啟動 Intent ${if (sent) "送出了但前景是 ${ads.fgPkg}" else "送不出去"} → 回桌面點圖示：$res${if (page > 0) "（翻了 $page 頁）" else ""}")
         nap(3000, gen)
         return true
     }
+
+    /** v2.8：滑動手勢（桌面翻頁用） */
+    private fun swipe(x0: Float, y0: Float, x1: Float, y1: Float): Boolean = try {
+        val p = Path().apply { moveTo(x0, y0); lineTo(x1, y1) }
+        dispatchGesture(GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(p, 0, 300)).build(), null, null)
+    } catch (t: Throwable) { Logger.log("滑動失敗：$t"); false }
 
     /** 在桌面找遊戲圖示（文字或說明等於 App 名稱）並用手勢點它 */
     private fun clickLauncherIcon(pkg: String): String {
@@ -646,7 +668,7 @@ class BotService : AccessibilityService() {
             tap(r.exactCenterX(), r.exactCenterY())
             return "點了「$label」(${r.centerX()},${r.centerY()})"
         }
-        return "桌面第一頁找不到「$label」"
+        return "找不到「$label」"
     }
 
     /** 縮放到寬 720 的分析畫面與換算回螢幕座標的倍率。v2.0：全程用 Img，不再建立兩份 Bitmap。 */
@@ -847,9 +869,11 @@ class BotService : AccessibilityService() {
                        else "  ★ 自動測試結果：IQ 加分牌和一般的同種牌沒有消去 → 之後加分牌當成另一種，只和加分牌配（已記住）")
         }
 
+        val hiddenTray = ArrayList<Int>()   // v2.8：托盤裡讀不到的牌（種類），見 Planner.hiddenTray
         fun resetLevelState() {
             black.clear(); lastCount = -1; last = null; badgeTray.clear(); stuckTaps.clear(); stuckPairs = -1
             trayModel = ArrayList(); pairs = 0; rechecks = 0; deadStreak = 0; deadSig = null; sinceProgress = 0
+            hiddenTray.clear()
             prevSig = null
             Recognizer.reset()
             // v2.1：學到的新牌保留（重開、換關都不清掉）並存檔，下次執行沿用
@@ -879,6 +903,7 @@ class BotService : AccessibilityService() {
         var loneTaps = 0              // 收尾後備偵測點擊次數
         val dialogTaps = HashMap<Long, Int>()        // 彈窗 X 每個位置點過幾次
         var oosIgnoredWarn = 0L
+        var blackSeenAt = 0L          // v2.8：截圖開始全黑的時間（受保護的廣告視窗）
         memTiles.reset()
         while (running && loopGen.get() == gen) {
           try {
@@ -966,6 +991,21 @@ class BotService : AccessibilityService() {
             failShots = 0
             ads.setScreen((s.img.w * s.k).toInt(), (s.img.h * s.k).toInt())
 
+            // v2.8（12/06 17:42～17:46、18:01～18:05）：Meta 廣告的視窗受保護，截圖全黑；活動事件卻已經說「遊戲在前景」，
+            // 舊版當成「非關卡畫面」等了 4～5 分鐘（返回鍵 2 次、重開遊戲都沒解決）。全黑持續 2.5 秒 → 交給廣告處理。
+            if (prefs().getBoolean("adClose", true) && AdX.blackout(s.img)) {
+                val tb = System.currentTimeMillis()
+                if (blackSeenAt == 0L) blackSeenAt = tb
+                if (tb - blackSeenAt >= 2500) {
+                    step++
+                    Logger.log("#$step 畫面全黑 ${(tb - blackSeenAt) / 1000} 秒（受保護的廣告視窗蓋在遊戲上面；前景：${ads.fgCls.substringAfterLast('.')}）→ 當成廣告處理 截圖=${Logger.saveFrame(step, s.img)}")
+                    ads.noteBlackout(tb)
+                    blackSeenAt = 0L; prevSig = null
+                    phases.add(PhaseClock.WAIT, tb - iterT0); phases.flushNoStep()
+                    continue
+                }
+            } else blackSeenAt = 0L
+
             // 等動畫結束（v2.1 加快但更嚴格）：
             //  - 點擊後先確認畫面「真的變了」（被點的牌飛走），最多等 1.5 秒；避免在動畫開始前就判讀而誤判「沒反應」。
             //  - 之後要連續 2 次（快速模式 3 張圖、約 0.25 秒）幾乎沒有變化才判讀。舊版只看全畫面平均差異，
@@ -1049,7 +1089,8 @@ class BotService : AccessibilityService() {
             val tAnalyze = System.currentTimeMillis() - t0
             phases.add(PhaseClock.ANALYZE, tAnalyze)
             consecutiveErrors = 0
-            val trayN = a.tray.size
+            // v2.8：畫面讀得到的張數＋讀不到但確定在托盤裡的牌
+            var trayN = a.tray.size + hiddenTray.size
             emptyStreak = if (a.tiles.isEmpty()) emptyStreak + 1 else 0
 
             // 失敗彈窗的四張縮小示意牌曾被當成盤面，造成 bot 點到彈窗內部並把
@@ -1145,6 +1186,18 @@ class BotService : AccessibilityService() {
                 } else {
                     val matched = lt.status == Status.MATCH
                     val expectN = if (matched) lt.trayN - 1 else lt.trayN + 1
+                    // v2.8：托盤「看不到的牌」對帳。
+                    //  - 放入一張牌：牌已離開盤面、畫面托盤卻沒變多 → 那張牌在托盤裡只是讀不到，記下來（舊版改信畫面 → 再放一張就滿）
+                    //  - 比預期多：之前讀不到的牌現在讀得到了，或剛好被配掉（畫面張數沒少）→ 從清單拿掉
+                    if (!matched && !stillThere && trayN == lt.trayN && a.trayVisible && hiddenTray.size < 2) {
+                        hiddenTray.add(lt.type); trayN++
+                        Logger.log("  托盤：${TileBank.name(lt.type)} 已離開盤面，托盤卻讀不到它（畫面 ${a.tray.size} 張）→ 當成在托盤裡（看不到的 ${hiddenTray.size} 張）")
+                    } else if (trayN > expectN && hiddenTray.isNotEmpty()) {
+                        val k = minOf(trayN - expectN, hiddenTray.size)
+                        repeat(k) { hiddenTray.removeAt(hiddenTray.indexOf(lt.type).takeIf { it >= 0 } ?: 0) }
+                        trayN -= k
+                        Logger.log("  托盤：之前讀不到的牌${if (matched) "被配掉了、或" else ""}現在讀得到了 → 看不到的剩 ${hiddenTray.size} 張")
+                    }
                     val m = trayModel
                     outcome = if (trayN == expectN) ExperiencePolicy.TapOutcome.SUCCESS else ExperiencePolicy.TapOutcome.UNEXPECTED
                     // v2.5 D：線上種類兩張一起被消掉 → 遊戲確認，才可以存檔、跨關沿用
@@ -1409,6 +1462,7 @@ class BotService : AccessibilityService() {
             beat("規劃")
             val t2 = System.currentTimeMillis()
             val plan = try {
+                Planner.hiddenTray = hiddenTray.toList()
                 Planner.planWithMemory(rf, black, trayModel, rechecks, if (useMemory) memory.view(a) else null, step.toLong(), guide = guide)
             } catch (e: Throwable) {
                 // 規劃器本身出錯：記錄下來重試，絕不當成死局
@@ -1486,6 +1540,7 @@ class BotService : AccessibilityService() {
                     if (restarts >= MAX_RESTARTS) { stop("同一關已重開 $MAX_RESTARTS 次仍未過關"); break }
                     restarts++
                     Logger.log("  ${if (deadStreak >= 2) "確認沒有安全的步" else "連續 $sinceProgress 輪沒有進展"}：托盤=${plan.tray.joinToString(",", "[", "]") { TileBank.name(it) }}，本局已消 $pairs 對，第 $restarts 次重開")
+                    Logger.saveImg(s.img, "dead", full = true)     // v2.8：重開前的盤面（原尺寸、不會被一般截圖的上限刪掉）
                     restart(s.k)
                     resetLevelState()
                 }

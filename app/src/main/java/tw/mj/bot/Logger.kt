@@ -108,15 +108,16 @@ object Logger {
     }
 
     /** 廣告等特殊畫面（半解析度，檔名 x_時間_標籤.jpg，不會被一般截圖的保留上限刪掉；v2.6：x_ 檔最多保留 [KEEP_X] 張） */
-    fun saveImg(img: Img, tag: String) {
+    fun saveImg(img: Img, tag: String, full: Boolean = false) {
         val d = dir ?: return
         try {
             val fd = File(d, "frames").apply { mkdirs() }
             val b = toBitmap(img)
-            val s = Bitmap.createScaledBitmap(b, img.w / 2, img.h / 2, true)
+            // v2.8：full = 原尺寸（重開前的盤面，要看得清牌面才能查辨識錯誤）
+            val s = if (full) b else Bitmap.createScaledBitmap(b, img.w / 2, img.h / 2, true)
             val t = SimpleDateFormat("HHmmss_SSS", Locale.US).format(Date())
             try {
-                File(fd, "x_${t}_$tag.jpg").outputStream().use { s.compress(Bitmap.CompressFormat.JPEG, 70, it) }
+                File(fd, "x_${t}_$tag.jpg").outputStream().use { s.compress(Bitmap.CompressFormat.JPEG, if (full) 88 else 70, it) }
             } finally {
                 if (s !== b) s.recycle()
                 b.recycle()

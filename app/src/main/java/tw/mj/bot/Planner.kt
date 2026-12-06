@@ -71,6 +71,8 @@ object Planner {
     /** 最後手段：到托盤某種的距離上限，以及最多比最佳猜測差多少 */
     const val PLAUSIBLE_D = 28f
     const val PLAUSIBLE_GAP = 8f
+    /** v2.8：最佳猜測就是托盤裡的某一種時，最後手段接受的距離上限 */
+    const val PLAUSIBLE_BEST_D = 70f
     /** v2.5：走進死局（托盤 容量−1 張單牌、沒有已知的牌能配）的扣分；可點的未知牌每張有 [P_UNKNOWN_MATCH]×托盤張數 的機會救回來 */
     @JvmStatic var DEAD_PENALTY = 60f
     @JvmStatic var P_UNKNOWN_MATCH = 0.06f
@@ -87,9 +89,22 @@ object Planner {
      * - 有 SURE 的格子與記錄不一致 → 以畫面為準（記錄出錯，例如點擊結果判讀錯）。
      * - 沒有可用記錄 → 畫面；不確定的格子記為未知（佔一格、不能配）。
      */
-    fun readTray(tray: List<TileBank.Recog>, model: List<Int>?): TrayRead {
-        val vis = tray.map { if (it.sure) TileBank.canonical(it.cls) else -1 }
-        if (model != null && model.size == tray.size) {
+    /**
+     * v2.8：托盤裡「看不到」的牌（種類；-1 = 不知道）。12/06 17:30:04、17:38:37：放入一張牌後牌已離開盤面，畫面上的托盤
+     * 卻還是 2 張（那張牌在托盤裡讀不到）→ 舊版改用畫面（2 張），下一步再放一張 → 托盤滿 → Out of space（本局已消 29、30 對）。
+     * bot 把這種牌記在這裡，規劃時當成托盤裡的一格（有種類就可以配）。由 BotService 在每次規劃前設定。
+     */
+    @JvmStatic var hiddenTray: List<Int> = emptyList()
+
+    fun readTray(tray: List<TileBank.Recog>, model: List<Int>?, hidden: List<Int> = hiddenTray): TrayRead {
+        val vis = tray.map { if (it.sure) TileBank.canonical(it.cls) else -1 } + hidden.map { if (it >= 0) TileBank.canonical(it) else -1 }
+        val hn = if (hidden.isEmpty()) "" else "＋看不到的 ${hidden.size} 張"
+        val r = readTray0(vis, model)
+        return if (hn.isEmpty()) r else TrayRead(r.types, r.unknown, r.note + hn)
+    }
+
+    private fun readTray0(vis: List<Int>, model: List<Int>?): TrayRead {
+        if (model != null && model.size == vis.size) {
             val m = model.map { TileBank.canonical(it) }
             // 托盤依放入順序排列，但同種消除後會往左補，因此用多重集合比較
             val left = m.toMutableList()
@@ -102,7 +117,7 @@ object Planner {
             // v2.1 修正圖庫標註（log 083726 的托盤 6 條曾被標成 9 條）後，畫面 SURE 在全部 log 的交叉驗證為 0 錯。
             return TrayRead(vis, vis.count { it < 0 }, "畫面（記錄 ${m.map { TileBank.name(it) }} 與畫面不符）")
         }
-        return TrayRead(vis, vis.count { it < 0 }, if (model == null) "畫面" else "畫面（記錄 ${model.size} 張≠畫面 ${tray.size} 張）")
+        return TrayRead(vis, vis.count { it < 0 }, if (model == null) "畫面" else "畫面（記錄 ${model.size} 張≠畫面 ${vis.size} 張）")
     }
 
     fun plan(rf: RecFrame, black: List<Tile>, trayModel: List<Int>?, rechecks: Int, timeMs: Long = TIME_MS, guide: PlanGuide? = null): Plan {
@@ -333,7 +348,9 @@ object Planner {
 
         // ---- 沒有「已知且安全」的步：分清楚原因
         val physFree = (0 until n).filter { open(it, 0L) }
-        val uncertain = physFree.filter { type[it] < 0 && rf.rec[it] != null && tiles[it].face?.full == true }
+        // v2.8：牌面被遮掉一部分（≥ 6 成看得到，和 Recognizer 配對新牌的門檻相同）也算：圖片牌常被誤遮一條（衣櫃的直線），
+        // 舊版只認完整牌面 → 這種牌永遠不會被探測，規劃器一直「重新截圖」直到判定沒有進展而重開
+        val uncertain = physFree.filter { type[it] < 0 && rf.rec[it] != null && tiles[it].face?.let { f -> f.full || f.visibleCells >= 0.6f * Face.W * Face.H } == true }
         if (physFree.isEmpty()) {
             d.append("\n  沒有偵測到可點的牌（牌=$n）")
             return Plan(if (n == 0) Status.NO_TILES else Status.RECHECK, null, -1, "沒有可點的牌，重新截圖", d.toString(), nodes, truncated, tray, candIdx, poolIdx, tr.note)
@@ -351,12 +368,18 @@ object Planner {
             // 點它不會比重開更差，而猜對就能繼續。
             // v2.1：「可能」= 到托盤中某一種的距離不比最佳猜測差太多，而且本身不離譜（log 083726 #678 點了一張
             // 最佳猜測是 1 條、只因「第二接近」的百合（距離 43）在托盤裡，結果塞滿）。
+            // v2.8（12/06 log，第 13 關 14 次嘗試有 4 次這樣重開）：(212,563) 那張牌的「最佳猜測」就是托盤裡的那一種
+            // （F_chrys/31、F_sunbunch/36、N25/38、N4/38），只因距離 > 28 就被當成「不像」，直接重開。線上學到的種類
+            // （N*）樣本少，距離 30～60 很常見。最佳猜測本身就在托盤裡 → 距離 ≤ [PLAUSIBLE_BEST_D] 都算「可能」：
+            // 猜錯 = 托盤滿 = 重開，和不點的結果一樣；猜對就能繼續。排序時這類比「第二接近才是托盤種類」的優先。
             fun plausibility(i: Int): Float {
                 val r = rf.rec[i]!!
-                return tray.filter { it >= 0 }.minOfOrNull { r.distTo(it) }?.takeIf { it <= PLAUSIBLE_D && it <= r.d1 + PLAUSIBLE_GAP } ?: Float.MAX_VALUE
+                val inTray = tray.filter { it >= 0 }
+                if (r.cls in inTray && r.d1 <= PLAUSIBLE_BEST_D) return r.d1 - 1000f
+                return inTray.minOfOrNull { r.distTo(it) }?.takeIf { it <= PLAUSIBLE_D && it <= r.d1 + PLAUSIBLE_GAP } ?: Float.MAX_VALUE
             }
             val p = uncertain.filter { plausibility(it) < Float.MAX_VALUE }.minByOrNull { plausibility(it) }
-            if (p != null) return Plan(Status.PROBE, tiles[p], tray.filter { it >= 0 }.minByOrNull { rf.rec[p]!!.distTo(it) } ?: -1,
+            if (p != null) return Plan(Status.PROBE, tiles[p], rf.rec[p]!!.cls.takeIf { it in tray } ?: tray.filter { it >= 0 }.minByOrNull { rf.rec[p]!!.distTo(it) } ?: -1,
                 "最後手段：托盤已滿 3 張，點可能配對的不確定牌 ${rf.rec[p]}（不配就等同重開）", d.toString(), nodes, truncated, tray, candIdx, poolIdx, tr.note)
             return Plan(Status.NO_SAFE_MOVE, null, -1, "沒有不會塞滿托盤的步（不確定的牌都不像托盤裡的牌）", d.toString(), nodes, truncated, tray, candIdx, poolIdx, tr.note)
         }

@@ -520,11 +520,19 @@ object Vision {
             }
             if (!cov) {
                 // 從上方伸進來的牌：左緣線在牌面內，而且從牌面頂端就開始
+                // v2.8（使用者 12/06 截圖：收尾剩 4 張，上面那張衣櫃圖片牌被判「壓於?」、規劃器一直 RECHECK）：
+                // 圖片裡的直線（衣櫃的側板）也是「從牌面頂端開始的左緣線」。真的從上方伸進來的牌，那條線在這張牌的
+                // 上緣之上也看得到（那張牌的上緣比這張高）；只在牌面裡面的線不算。
                 val head = (0.15f * unit).toInt()
+                val above0 = max(0, top - (0.3f * unit).toInt()); val above1 = top - 2
                 loop@ for (x in ix0 until ix1) {
                     var n = 0; var nh = 0
                     for (y in iy0 until iy1) if (lm[y * w + x]) { n++; if (y - iy0 < head) nh++ }
-                    if (nh > 0.5f * head && n >= 0.5f * unit) { cov = true; break@loop }
+                    if (nh > 0.5f * head && n >= 0.5f * unit) {
+                        var na = 0
+                        for (y in above0 until above1) if (lm[y * w + x] || (x > 0 && lm[y * w + x - 1]) || (x + 1 < w && lm[y * w + x + 1])) na++
+                        if (above1 > above0 && na >= 0.4f * (above1 - above0)) { cov = true; break@loop }
+                    }
                 }
             }
 
