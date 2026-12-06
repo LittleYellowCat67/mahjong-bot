@@ -97,6 +97,32 @@ class MainActivity : Activity() {
             isChecked = p.getBoolean(BotService.AUTO_RESUME_KEY, true)
             setOnCheckedChangeListener { _, c -> p.edit().putBoolean(BotService.AUTO_RESUME_KEY, c).apply() }
         })
+        // v2.7：懸浮介面與關卡同步
+        root.addView(CheckBox(this).apply {
+            text = "顯示資訊面板（左上角：第幾關、這關時間、總時間、廣告時間；也會畫進縮時影片）"
+            isChecked = p.getBoolean(BotService.PANEL_KEY, true)
+            setOnCheckedChangeListener { _, c -> p.edit().putBoolean(BotService.PANEL_KEY, c).apply()
+                Toast.makeText(this@MainActivity, "重新開啟無障礙服務後生效", Toast.LENGTH_SHORT).show() }
+        })
+        root.addView(CheckBox(this).apply {
+            text = "按 ▶ 開始時若在關卡中：先重開 → 回首頁 → 重新進入（盤面從頭開始、讀出關卡編號）"
+            isChecked = p.getBoolean(BotService.SYNC_KEY, true)
+            setOnCheckedChangeListener { _, c -> p.edit().putBoolean(BotService.SYNC_KEY, c).apply() }
+        })
+        root.addView(TextView(this).apply { text = "目前關卡（讀不到時手動指定，下次按 ▶ 時套用；留空 = 自動）：" })
+        root.addView(android.widget.EditText(this).apply {
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            hint = p.getInt("levelNo", 0).takeIf { it > 0 }?.let { "目前記錄：第 $it 關" } ?: "例如 12"
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(t: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun onTextChanged(t: CharSequence?, a: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(e: android.text.Editable?) {
+                    val n = e?.toString()?.toIntOrNull()
+                    if (n != null && n in 1..99999) p.edit().putInt(BotService.LEVEL_KEY, n).apply()
+                    else p.edit().remove(BotService.LEVEL_KEY).apply()
+                }
+            })
+        })
         root.addView(Button(this).apply {
             // v2.1：學到的新牌（圖庫沒有的圖案）會存檔沿用；學錯時可以清掉重學
             text = "清除學到的新牌（目前 ${TileBank.onlineClasses} 種）"

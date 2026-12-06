@@ -78,6 +78,19 @@ object Logger {
             if (frameSeq < 0) frameSeq = (fd.listFiles()?.mapNotNull { it.name.removeSuffix(".jpg").toIntOrNull() }?.maxOrNull() ?: 0) + 1
             "%06d.jpg".format(frameSeq++)
         }
+        // v2.7：JPEG 壓縮（720×1600 約 50～150 ms）改在背景執行緒做，主迴圈不等它；積了 3 張以上還沒存完就略過這張
+        if (pendingSaves.get() >= 3) return "（略過：存圖忙碌）"
+        pendingSaves.incrementAndGet()
+        saver.execute {
+            try { writeFrame(fd, name, img) } finally { pendingSaves.decrementAndGet() }
+        }
+        return "frames/$name"
+    }
+
+    private val pendingSaves = java.util.concurrent.atomic.AtomicInteger(0)
+    private val saver = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "frame-saver").apply { priority = Thread.MIN_PRIORITY } }
+
+    private fun writeFrame(fd: File, name: String, img: Img) {
         // v2.6：存圖失敗（空間不足等）只記一筆，不讓這一步失敗（舊版會算成「本輪例外」，連續 5 次就停止 bot）
         try {
             fd.mkdirs()
@@ -91,9 +104,7 @@ object Logger {
             }
         } catch (e: Throwable) {
             log("存截圖失敗：$e")
-            return "-"
         }
-        return "frames/$name"
     }
 
     /** 廣告等特殊畫面（半解析度，檔名 x_時間_標籤.jpg，不會被一般截圖的保留上限刪掉；v2.6：x_ 檔最多保留 [KEEP_X] 張） */

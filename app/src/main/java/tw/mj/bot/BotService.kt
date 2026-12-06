@@ -17,6 +17,7 @@ import android.view.MotionEvent
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import android.view.WindowManager.LayoutParams
@@ -32,6 +33,10 @@ class BotService : AccessibilityService() {
     /** v2.0：每次按 ▶ 都是新的一代；舊的迴圈發現代數不同就結束（舊版快速 ■▶ 會讓兩個迴圈同時點擊）。 */
     private val loopGen = AtomicInteger(0)
     private var btn: TextView? = null
+    /** v2.7：各階段耗時、面板統計、記憶牌 */
+    private val phases = PhaseClock()
+    private val stats = RunStats()
+    private val memTiles = MemoryTiles()
     private val main = Handler(Looper.getMainLooper())
     private val exec = Executors.newSingleThreadExecutor()
     private lateinit var ads: AdCloser
@@ -58,7 +63,13 @@ class BotService : AccessibilityService() {
         /** v2.1 動作節奏：輪詢間隔（有螢幕擷取／只有無障礙截圖）與點擊後的最短等待 */
         const val POLL_FAST_MS = 120L
         const val POLL_SLOW_MS = 350L
-        const val POST_TAP_MS = 250L
+        const val POST_TAP_MS = 150L    // v2.7：250 → 150（點擊後本來就會等「畫面真的變了」最多 1.5 秒）
+        /** v2.7 設定鍵：顯示資訊面板 */
+        const val PANEL_KEY = "panel"
+        /** v2.7 設定鍵：開始時若在關卡中，先重開 → 回首頁 → 重新進入（確定關卡編號、乾淨的盤面） */
+        const val SYNC_KEY = "syncOnStart"
+        /** v2.7 設定鍵：使用者指定的目前關卡（下次開始時套用一次） */
+        const val LEVEL_KEY = "levelOverride"
 
         /** v2.6：bot 是否正在執行（App 畫面用：執行中不能清除學到的新牌） */
         @Volatile var isRunning = false; private set
@@ -220,14 +231,36 @@ class BotService : AccessibilityService() {
 
     // ---------- 可拖動的開關按鈕 ----------
 
+    // ---------- v2.7 懸浮介面（參考 BlockBlastBot：可拖動的控制列＋固定位置的資訊面板）----------
+    private var bar: LinearLayout? = null
+    private var barLp: WindowManager.LayoutParams? = null
+    private var panel: TextView? = null
+    private var panelLp: WindowManager.LayoutParams? = null
+    private var syncBtn: TextView? = null
+    /** 使用者按了 ⟳：下一個關卡畫面先「重開 → 回首頁 → 重新進入」（讀出關卡編號、從乾淨的盤面開始） */
+    @Volatile private var syncRequested = false
+    /** 手動按「開始」才在第一個關卡畫面同步；看門狗、自動繼續重新啟動時不重開（不丟掉進度） */
+    @Volatile private var syncOnThisStart = false
+
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+    private fun roundBtn(label: String, color: Int): TextView = TextView(this).apply {
+        text = label
+        textSize = 14f
+        setTextColor(Color.WHITE)
+        gravity = Gravity.CENTER
+        setPadding(dp(10), dp(6), dp(10), dp(6))
+        setBackgroundColor(color)
+    }
+
     private fun addOverlay(realW: Int, realH: Int) {
         val wm = getSystemService(WINDOW_SERVICE) as WindowManager
-        val v = TextView(this).apply {
-            text = "▶"
-            textSize = 18f
-            setTextColor(Color.WHITE)
-            setBackgroundColor(0xAA000000.toInt())
-            setPadding(28, 10, 28, 10)
+        // ---- 控制列（整條可拖動；位置記住）：▶/■ 開始停止、⟳ 同步關卡
+        val run = roundBtn("▶", 0xCC000000.toInt())
+        val sync = roundBtn("⟳", 0xCC1E5B8C.toInt())
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(run); addView(sync)
         }
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -238,33 +271,104 @@ class BotService : AccessibilityService() {
         ).apply {
             flags = flags or LayoutParams.FLAG_KEEP_SCREEN_ON
             gravity = Gravity.TOP or Gravity.START
-            // 預設放在下方「洗牌」和「提示」按鈕中間：bot 不會點那裡，也不在廣告四個角落（不會擋住廣告的關閉鈕）
-            // v2.6：用實際螢幕高度。舊版用 displayMetrics（vivo 是 1457 而不是 1600），按鈕落在 y≈1333，蓋到盤面最下面一排牌
-            x = (realW * 0.33f).toInt()
-            y = (realH * 0.915f).toInt()
+            // 預設在下方「洗牌」和「提示」按鈕中間（v2.6：實際螢幕高度 0.915）；拖過就用記住的位置
+            x = prefs().getInt("barX", (realW * 0.30f).toInt())
+            y = prefs().getInt("barY", (realH * 0.915f).toInt())
         }
         var downX = 0f; var downY = 0f; var startX = 0; var startY = 0; var dragging = false
-        v.setOnTouchListener { _, e ->
-            when (e.action) {
-                MotionEvent.ACTION_DOWN -> {
-                    downX = e.rawX; downY = e.rawY; startX = lp.x; startY = lp.y; dragging = false
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dx = e.rawX - downX; val dy = e.rawY - downY
-                    if (!dragging && (abs(dx) > 20 || abs(dy) > 20)) dragging = true
-                    if (dragging) {
-                        lp.x = startX + dx.toInt(); lp.y = startY + dy.toInt()
-                        wm.updateViewLayout(v, lp)
+        fun attach(v: TextView, onClick: () -> Unit) {
+            v.setOnTouchListener { _, e ->
+                when (e.action) {
+                    MotionEvent.ACTION_DOWN -> { downX = e.rawX; downY = e.rawY; startX = lp.x; startY = lp.y; dragging = false }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = e.rawX - downX; val dy = e.rawY - downY
+                        if (!dragging && (abs(dx) > 20 || abs(dy) > 20)) dragging = true
+                        if (dragging) { lp.x = startX + dx.toInt(); lp.y = startY + dy.toInt(); try { wm.updateViewLayout(row, lp) } catch (_: Throwable) {} }
                     }
+                    MotionEvent.ACTION_UP -> if (!dragging) onClick() else prefs().edit().putInt("barX", lp.x).putInt("barY", lp.y).apply()
                 }
-                MotionEvent.ACTION_UP -> if (!dragging) toggle()
+                true
             }
-            true
         }
-        try { wm.addView(v, lp); btn = v } catch (t: Throwable) { Logger.log("懸浮按鈕加不上去：$t") }
+        attach(run) { toggle() }
+        attach(sync) {
+            syncRequested = true
+            toast("下一個關卡畫面：重開 → 回首頁 → 重新進入（讀出關卡編號）")
+            if (!running) toggle()
+        }
+        try { wm.addView(row, lp); bar = row; barLp = lp; btn = run; syncBtn = sync } catch (t: Throwable) { Logger.log("懸浮控制列加不上去：$t") }
+
+        // ---- 資訊面板（固定在左上角托盤左側的空白處、不攔截觸控）：第幾關、這關時間、總時間、廣告時間
+        if (prefs().getBoolean(PANEL_KEY, true)) {
+            val tv = TextView(this).apply {
+                textSize = 10f
+                setTextColor(Color.WHITE)
+                setPadding(dp(6), dp(3), dp(6), dp(3))
+                setBackgroundColor(0x88000000.toInt())
+                text = stats.panel(System.currentTimeMillis())
+            }
+            val plp = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                // 關卡畫面的托盤在 x 190～530、y 152～262（寬 720）；左側 x < 180 到盤面上緣（約 y 290）之間是空的
+                x = (realW * 0.011f).toInt()
+                y = (realH * 0.092f).toInt()
+            }
+            try { wm.addView(tv, plp); panel = tv; panelLp = plp } catch (t: Throwable) { Logger.log("資訊面板加不上去：$t") }
+        }
+        main.removeCallbacks(panelTick); main.post(panelTick)
+        installRecOverlay(realW, realH)
     }
 
-    private fun setBtn(s: String) = main.post { btn?.text = s }
+    /** 錄影疊加用：懸浮元件位置（主執行緒每秒更新，擷取執行緒讀） */
+    @Volatile private var ovRects: List<IntArray> = emptyList()
+    @Volatile private var panelXY = intArrayOf(0, 0)
+
+    private val panelTick: Runnable = object : Runnable {
+        override fun run() {
+            try {
+                panel?.text = stats.panel(System.currentTimeMillis())
+                ovRects = listOfNotNull(viewRect(bar), viewRect(panel))
+                viewRect(panel)?.let { panelXY = intArrayOf(it[0], it[1]) }
+            } catch (_: Throwable) {}
+            main.postDelayed(this, 1000)
+        }
+    }
+
+    /** v2.7：縮時影片疊加層（抹掉控制列與面板、重畫清楚的面板） */
+    private fun installRecOverlay(realW: Int, realH: Int) {
+        panelXY = intArrayOf((realW * 0.011f).toInt(), (realH * 0.092f).toInt())
+        Recorder.overlay = {
+            val now = System.currentTimeMillis()
+            RecOverlay(ovRects, if (prefs().getBoolean(PANEL_KEY, true)) stats.panel(now).lines() else emptyList(), panelXY[0], panelXY[1], realW)
+        }
+    }
+
+    /** 懸浮元件在螢幕上的範圍（錄影時抹掉、換成乾淨重畫的面板） */
+    private fun viewRect(v: android.view.View?): IntArray? {
+        if (v == null || v.width <= 0) return null
+        val loc = IntArray(2)
+        v.getLocationOnScreen(loc)
+        return intArrayOf(loc[0], loc[1], loc[0] + v.width, loc[1] + v.height)
+    }
+
+    private fun setBtn(s: String) {
+        stats.state = when {
+            s.startsWith("▶") -> "已停止"
+            s.length > 1 -> s.removePrefix("■").trim()
+            else -> "執行中"
+        }
+        if (s.startsWith("▶")) stats.stop(System.currentTimeMillis())
+        main.post { btn?.text = s }
+    }
+
+    /** v2.7：關卡編號存起來（下次開啟沿用） */
+    private fun saveLevelNo() { stats.level?.let { prefs().edit().putInt("levelNo", it).apply() } }
     private fun toast(s: String) = main.post { Toast.makeText(this, s, Toast.LENGTH_LONG).show() }
 
     private fun toggle() {
@@ -284,7 +388,17 @@ class BotService : AccessibilityService() {
     /** v2.6：開始（或由看門狗、自動繼續重新開始）一個新的主迴圈；舊的迴圈看到代數不同就會結束 */
     private fun startLoop(why: String) {
         running = true; isRunning = true
+        syncOnThisStart = why == "開始"
         val gen = loopGen.incrementAndGet()
+        // v2.7：面板統計（總時間只算 bot 在跑的時間；關卡編號：App 裡指定的優先，其次是上次記住的）
+        val nowS = System.currentTimeMillis()
+        if (!stats.running) stats.start(nowS)
+        if (stats.level == null) stats.level = prefs().getInt("levelNo", 0).takeIf { it > 0 }
+        prefs().getInt(LEVEL_KEY, 0).takeIf { it > 0 }?.let {
+            stats.level = it; stats.pendingLevel = null; stats.levelStartMs = nowS
+            prefs().edit().remove(LEVEL_KEY).apply(); saveLevelNo()
+            Logger.log("關卡編號：使用 App 裡指定的第 $it 關")
+        }
         lastBeat = System.currentTimeMillis(); phase = "啟動"
         prefs().edit().putBoolean(WAS_RUNNING, true).putLong(ALIVE_AT, lastBeat).apply()
         setBtn("■")
@@ -594,6 +708,7 @@ class BotService : AccessibilityService() {
     /** 右上角選單 → Restart（座標以寬 720 的截圖為準）。 */
     private fun restart(k: Float) {
         Logger.log("=== 重新開始本關")
+        stats.attempts++; memTiles.reset()
         setRecording(false)
         finishRecording(false, "lost")   // 輸掉的那局：刪除影片（規則照舊）
         tap(668f * k, 110f * k)
@@ -608,12 +723,57 @@ class BotService : AccessibilityService() {
      * 「Skip this level」一律不碰。
      */
     private fun tapOosRestart(k: Float, b: Screens.Button?) {
+        stats.attempts++; memTiles.reset()
         pauseRecordingFrom(lastGameNs)
         finishRecording(false, "lost")
         // 偵測不到按鈕時的後備位置：測試者截圖量到的 Restart 中心 (360, 1015)
         val x = b?.cx ?: 360; val y = b?.cy ?: 1015
         if (!tap(x * k, y * k)) Logger.log("Out of space：Restart 手勢未送達，下一輪重試")
         Thread.sleep(3000)
+    }
+
+    /**
+     * v2.7「同步關卡」：重開本關 → 左上角返回鍵回首頁 → 從首頁的「Level N」重新進入。
+     * 使用者：中途開始時只按返回不夠（盤面不會重置），要先重開再退出重進；首頁按鈕上讀得到目前第幾關。
+     * 20 秒內沒看到首頁就放棄（照常繼續，log 記錄）。
+     */
+    private fun syncLevel(k: Float, gen: Int): Boolean {
+        Logger.log("=== 同步關卡：重開 → 回首頁 → 重新進入")
+        setBtn("■ 同步關卡")
+        restart(k)
+        if (!running || loopGen.get() != gen) return false
+        tap(50f * k, 108f * k)          // 左上角返回鍵（寬 720 截圖量到的中心）
+        Thread.sleep(2500)
+        val until = System.currentTimeMillis() + 20_000
+        var backs = 1
+        while (running && loopGen.get() == gen && System.currentTimeMillis() < until) {
+            beat("同步關卡")
+            val s = shoot() ?: run { Thread.sleep(500); null } ?: continue
+            if (Screens.isHome(s.img)) {
+                val p = Screens.primaryButton(s.img)!!
+                val n = LevelOcr.read(s.img, p.b)
+                stats.pendingLevel = n
+                Logger.saveImg(s.img, "sync_home")
+                Logger.log("  首頁：按鈕 ${p.b}" + (if (n != null) "，Level $n" else "（讀不到關卡編號：${LevelOcr.lastNote}）") + "（截圖 sync_home）")
+                tap(p.b.cx * k, p.b.cy * k)
+                Thread.sleep(2500)
+                setBtn("■")
+                return true
+            }
+            if (Vision.trayVisible(s.img)) {
+                // 還在關卡裡（返回鍵沒反應）：再按一次，最多 3 次
+                if (backs < 3) { backs++; tap(50f * k, 108f * k); Thread.sleep(2000) } else Thread.sleep(700)
+                continue
+            }
+            // 確認離開之類的對話框：只有一個主要按鈕就按它
+            val p = Screens.primaryButton(s.img)
+            if (p != null) { Logger.log("  同步：按對話框按鈕 ${p.b}"); tap(p.b.cx * k, p.b.cy * k); Thread.sleep(1500) }
+            else Thread.sleep(700)
+        }
+        shoot()?.let { Logger.saveImg(it.img, "sync_fail") }
+        Logger.log("  同步關卡：20 秒內沒有回到首頁，照常繼續（截圖 sync_fail）")
+        setBtn("■")
+        return false
     }
 
     /** 上一次點擊的內容，下一輪用新畫面核對結果。 */
@@ -643,6 +803,8 @@ class BotService : AccessibilityService() {
         var restarts = 0
         var prevSig: IntArray? = null
         val black = ArrayList<Tile>()
+        val stuckTaps = HashMap<Tile, Int>()        // v2.7：這段（同一個已消對數）裡點了沒反應的次數
+        var stuckPairs = -1
         var lastCount = -1
         var last: LastTap? = null
         var trayModel: MutableList<Int>? = null   // null = 不確定，改用畫面判讀（托盤清空後開始記錄）
@@ -686,7 +848,7 @@ class BotService : AccessibilityService() {
         }
 
         fun resetLevelState() {
-            black.clear(); lastCount = -1; last = null; badgeTray.clear()
+            black.clear(); lastCount = -1; last = null; badgeTray.clear(); stuckTaps.clear(); stuckPairs = -1
             trayModel = ArrayList(); pairs = 0; rechecks = 0; deadStreak = 0; deadSig = null; sinceProgress = 0
             prevSig = null
             Recognizer.reset()
@@ -704,6 +866,20 @@ class BotService : AccessibilityService() {
         var nonLevelSince = 0L        // 這一段非關卡畫面從什麼時候開始
         var nonLevelActAt = 0L        // 上一次在非關卡畫面做補救（返回鍵、重開遊戲）的時間
         var nonLevelBacks = 0
+        // v2.7
+        phases.resetRun()
+        var lastLevelAt = 0L          // 上一次看到關卡畫面（托盤在）的時間
+        var noTrayStreak = 0          // 連續幾次看不到托盤
+        var levelPeak = 0             // 這一關看過的最多牌數（過關判斷：開局要有 6 張以上）
+        var levelTaps = 0             // 這一關成功送出的點擊數
+        var wonLast = false           // 剛判定過關（回到關卡畫面時當成新關卡）
+        var startCheck = syncOnThisStart         // 開始後的第一個畫面：在關卡中就先同步（重開 → 回首頁 → 重新進入）
+        var pendingFlip: Tile? = null // 剛翻的記憶牌（下一輪確認真的翻開了）
+        var pendingAuto: Pair<Tile, Tile>? = null   // 翻第二張同種記憶牌（下一輪確認兩張一起消去）
+        var loneTaps = 0              // 收尾後備偵測點擊次數
+        val dialogTaps = HashMap<Long, Int>()        // 彈窗 X 每個位置點過幾次
+        var oosIgnoredWarn = 0L
+        memTiles.reset()
         while (running && loopGen.get() == gen) {
           try {
             beat("輪詢")
@@ -715,7 +891,9 @@ class BotService : AccessibilityService() {
                 toast("螢幕擷取被停止：改用無障礙截圖，不錄影")
             }
             hadCapture = fast
+            val iterT0 = System.currentTimeMillis()
             Thread.sleep(if (fast) POLL_FAST_MS else POLL_SLOW_MS)
+            val tPoll = System.currentTimeMillis() - iterT0
 
             // ---- 廣告／商店（沿用 JellyBot 的 AdCloser）：一定在遊戲邏輯之前
             val tNow = System.currentTimeMillis()
@@ -723,6 +901,9 @@ class BotService : AccessibilityService() {
                 val ctx = ads.context(tNow)
                 if (ctx != AdCloser.Ctx.NONE) {
                     beat("廣告")
+                    if (!ads.inEpisode()) stats.ads++     // v2.7：新的一段廣告
+                    val adT0 = iterT0
+                    try {
                     nonLevelSince = 0L          // 廣告時間不算在「非關卡畫面卡住」裡
                     pauseRecordingFrom(System.nanoTime() - 300_000_000L)
                     val img = fullImg()
@@ -737,6 +918,11 @@ class BotService : AccessibilityService() {
                     setBtn("■ 廣告")
                     Thread.sleep(d.coerceIn(100L, 3000L))
                     continue
+                    } finally {
+                        val dt = System.currentTimeMillis() - adT0
+                        stats.adMs += dt
+                        phases.add(PhaseClock.AD, dt); phases.flushNoStep()
+                    }
                 } else if (ads.inEpisode()) {
                     ads.endEpisode("game in front: ${ads.fgCls.substringAfterLast('.')}")
                     setBtn("■")
@@ -759,13 +945,17 @@ class BotService : AccessibilityService() {
                 setBtn("■ 等待")
                 prevSig = null
                 Thread.sleep(700)
+                phases.add(PhaseClock.WAIT, System.currentTimeMillis() - iterT0); phases.flushNoStep()
                 continue
             }
             notGameSince = 0L
 
             beat("截圖")
+            val tShot0 = System.currentTimeMillis()
             val s = shoot()
+            val tShot = System.currentTimeMillis() - tShot0
             if (s == null) {
+                phases.add(PhaseClock.SHOT, System.currentTimeMillis() - iterT0)
                 // v2.6：截圖連續失敗不再停止 bot（舊版 5 次就停）：等 2 秒再試，30 次（約 1 分鐘）才停
                 failShots++
                 if (failShots % 5 == 0) Logger.log("截圖連續失敗 $failShots 次")
@@ -792,7 +982,11 @@ class BotService : AccessibilityService() {
             val nowMs = System.currentTimeMillis()
             val ts = tapFocus
             if (ts != null) {
-                if (changedSamples(ts, fsig) < 6 && nowMs - tapAt < 1500) { unstable++; continue }
+                if (changedSamples(ts, fsig) < 6 && nowMs - tapAt < 1500) {
+                    unstable++; phases.settleRounds++
+                    phases.add(PhaseClock.AFTER_TAP, nowMs - iterT0)     // 等被點的牌真的動起來
+                    continue
+                }
                 tapFocus = null
                 if (nowMs - tapAt >= 1500) Logger.log("  點擊後 1.5 秒托盤和那張牌的位置都沒有變化")
             }
@@ -801,15 +995,18 @@ class BotService : AccessibilityService() {
             val needStable = if (fast) 2 else 1
             val maxWait = if (fast) 15 else 6
             if (stableRun < needStable && unstable < maxWait) {
-                unstable++
+                unstable++; phases.settleRounds++
+                phases.add(PhaseClock.SETTLE, System.currentTimeMillis() - iterT0)
                 continue
             }
+            phases.add(PhaseClock.POLL, tPoll); phases.add(PhaseClock.SHOT, tShot)
+            phases.add(PhaseClock.SETTLE, System.currentTimeMillis() - iterT0 - tPoll - tShot)
             if (stableRun < needStable) Logger.log("  畫面一直在變（${unstable} 輪），照樣判讀")
             unstable = 0
             stableRun = 0
 
             // ---- Out of space 彈窗（v2.1）：預設按 Restart（偵測按鈕實際位置）；勾選 Revive 且有 Free 標籤時才按 Revive；絕不按 Skip this level
-            val oos = Screens.outOfSpace(s.img)
+            val oos = phases.time(PhaseClock.POPUP) { Screens.outOfSpace(s.img) }
             if (oos != null) {
                 step++
                 val fname = Logger.saveFrame(step, s.img)
@@ -850,13 +1047,23 @@ class BotService : AccessibilityService() {
             val t0 = System.currentTimeMillis()
             val a = Vision.analyze(s.img)
             val tAnalyze = System.currentTimeMillis() - t0
+            phases.add(PhaseClock.ANALYZE, tAnalyze)
             consecutiveErrors = 0
             val trayN = a.tray.size
             emptyStreak = if (a.tiles.isEmpty()) emptyStreak + 1 else 0
 
             // 失敗彈窗的四張縮小示意牌曾被當成盤面，造成 bot 點到彈窗內部並把
             // 示意牌加進黑名單。正常盤面不會有這個 unit，因此先於任何盤面邏輯處理。
-            if (a.looksLikeOutOfSpace) {
+            // v2.7：Out of space 彈窗出現時整個畫面變暗、托盤看不到（[Vision.trayVisible] 對實機彈窗截圖都是 false）。
+            // log 085739 08:45:36～08:46:43（使用者回報「偶爾卡住不出牌」）：關卡收尾只剩 4～5 張、牌的間距大，
+            // 被判成「示意牌」，托盤明明看得到（2～3 張）仍每 4.7 秒按一次後備 Restart 位置 (360,1015)，卡了 70 秒，
+            // 最後真的輸掉。現在看得到托盤就一定不是彈窗。
+            val oosPlausible = !a.trayVisible
+            if (a.looksLikeOutOfSpace && !oosPlausible && System.currentTimeMillis() - oosIgnoredWarn > 10_000) {
+                oosIgnoredWarn = System.currentTimeMillis()
+                Logger.log("  （牌的排列像 Out of space 示意牌，但看得到托盤（$trayN/${a.trayCap} 張）→ 不是彈窗，照常出牌）")
+            }
+            if (a.looksLikeOutOfSpace && oosPlausible) {
                 // 有示意牌卻找不到按鈕（動畫中、或版面不同）：先等，連續 3 次才按後備的 Restart 位置
                 oosNoButtons++
                 Logger.log("偵測到 Out of space 示意牌（牌=${a.tiles.size} unit=${a.unit}）但找不到按鈕，第 $oosNoButtons 次")
@@ -874,21 +1081,67 @@ class BotService : AccessibilityService() {
             val t1 = System.currentTimeMillis()
             val rf = Recognizer.recognize(a)
             val tRec = System.currentTimeMillis() - t1
+            phases.add(PhaseClock.RECOG, tRec)
 
-            if (a.tiles.size != lastCount) black.clear()
-            lastCount = a.tiles.size
+            // v2.7：黑名單（點了沒反應的牌）只在托盤張數或已消對數改變時清掉。舊版「牌數改變就清」：
+            // 被點過的卡住的牌會變暗、時而偵測到時而偵測不到，牌數跳動 → 黑名單一直被清掉、同一張卡住的牌一點再點。
+            val blackKey = trayN * 1000 + pairs
+            if (blackKey != lastCount) black.clear()
+            lastCount = blackKey
+            // v2.7：同一張牌點了 2 次都沒反應 → 直到再消掉一對（可能把壓住它的牌拿走）之前都不點。
+            // log 085739 08:30:10～08:31:20：(416,511) 的 B5 被壓住，被點的那一下會變暗、偵測到的牌數 13↔16 跳動，
+            // 舊版每次都把黑名單清掉，同一張牌被點了 17 次，卡了 70 秒。
+            if (pairs != stuckPairs) { stuckTaps.clear(); stuckPairs = pairs }
+            for ((t, c) in stuckTaps) if (c >= 2 && black.none { it.near(t) }) black.add(t)
+
+            // ---- v2.7 記憶牌：先確認上一輪的翻牌結果
+            val memFrame = a.trayVisible && a.tiles.isNotEmpty()     // 非關卡畫面不能拿來核對翻牌
+            pendingFlip?.takeIf { memFrame }?.let { f ->
+                val i = a.tiles.indices.firstOrNull { a.tiles[it].near(f) }
+                if (i == null) {
+                    // 翻開後就不見了：剛好和翻開中的那張同種 → 兩張自動消去
+                    pairs++; sinceProgress = 0; memTiles.noteOtherTap()
+                    Logger.log("  記憶牌 $f 翻開後和翻開中的那張同種，自動消去，已消 $pairs 對")
+                } else if (rf.memBack[i]) {
+                    black.add(f); memTiles.noteOtherTap()
+                    Logger.log("  記憶牌 $f 翻不開（被壓住，會變暗）→ 這次托盤變化前不再點")
+                }
+            }
+            pendingFlip = null
+            pendingAuto?.takeIf { memFrame }?.let { (u, o) ->
+                val ui = a.tiles.indices.firstOrNull { a.tiles[it].near(u) }
+                val oi = a.tiles.indices.firstOrNull { a.tiles[it].near(o) }
+                if (ui == null && oi == null) {
+                    memTiles.noteAutoPair(u, o); pairs++; sinceProgress = 0
+                    Logger.log("  結果：兩張記憶牌自動消去，已消 $pairs 對（托盤 $trayN 張）")
+                } else {
+                    // 沒有消去：記住的圖案錯了 → 兩個位置都重新記
+                    memTiles.forget(u.l, u.t); memTiles.forget(o.l, o.t)
+                    Logger.log("  記憶牌：翻開第二張後沒有消去（記錯圖案？）→ 這兩個位置重新記")
+                    if (trayModel != null) trayModel = null
+                }
+            }
+            pendingAuto = null
+            val memNote = memTiles.apply(rf)
 
             // ---- 核對上一次點擊的結果
             val lt = last
             var tapEffective = false
             var outcome: ExperiencePolicy.TapOutcome? = null
             if (lt != null) {
-                val stillThere = a.tiles.indices.any { a.tiles[it].near(lt.tile) && (rf.type[it] == lt.type || lt.type < 0) }
+                // v2.7：只看位置。被點的卡住牌會變暗（使用者 12/06），變暗後常被辨識成別種 → 舊版「同位置且同種」判成
+                // 「點到了」，又因為托盤沒變而改用畫面判讀，卻不把它列入黑名單 → 一直點同一張卡住的牌。
+                // 點擊成功時托盤一定會 ±1，所以「同位置還有牌＋托盤張數沒變」就是沒反應。
+                val stillThere = a.tiles.indices.any { a.tiles[it].near(lt.tile) }
                 tapEffective = !(stillThere && trayN == lt.trayN)
                 if (stillThere && trayN == lt.trayN) {
                     black.add(lt.tile)
+                    val sk = stuckTaps.keys.firstOrNull { it.near(lt.tile) } ?: lt.tile
+                    stuckTaps[sk] = (stuckTaps[sk] ?: 0) + 1
                     outcome = ExperiencePolicy.TapOutcome.NO_RESPONSE
                     Logger.log("  結果：上一張沒反應，標記鎖住 ${lt.tile}")
+                    // v2.7：被點的卡住牌會變暗一下，多等 0.5 秒再判讀下一步（變暗的牌影響辨識）
+                    phases.time(PhaseClock.AFTER_TAP) { Thread.sleep(500) }
                 } else {
                     val matched = lt.status == Status.MATCH
                     val expectN = if (matched) lt.trayN - 1 else lt.trayN + 1
@@ -946,14 +1199,44 @@ class BotService : AccessibilityService() {
             // v2.6：盤面沒有牌、托盤卻「有牌」連續 3 次 → 也當成非關卡畫面。淺色畫面（白色彈窗、廣告結束畫面）會被讀出
             // 假的托盤格（JVM 掃描：全白畫面讀到 4 格），舊版會走到規劃、判「沒有可點的牌」兩次後執行 restart()，
             // 在不認得的畫面上盲點 (668,110) 和 (565,1307)。過關時最後一對飛進托盤的那 1～2 張畫面照舊走規劃。
-            if (a.tiles.isEmpty() && (trayN == 0 || emptyStreak >= 3)) {
+            // v2.7：看不到托盤 = 不是關卡畫面（結果畫面、首頁、彈窗蓋住、廣告結束畫面）。log 085739 的「過關？」誤判、
+            // 在非關卡畫面判讀出幾張「牌」都是這樣來的。關卡中偶爾一幀沒抓到托盤（特效）：要連續 2 次才算。
+            val nowL = System.currentTimeMillis()
+            noTrayStreak = if (a.trayVisible) 0 else noTrayStreak + 1
+            val noTray = !a.trayVisible && (noTrayStreak >= 2 || a.tiles.size < 6 || lastLevelAt == 0L || nowL - lastLevelAt > 5000)
+            // v2.7 收尾後備：盤面只剩整張圖片的牌（一般偵測抓不到），托盤看得到 → 直接點它（12/06 杯子蛋糕截圖卡在「等待」）
+            if (a.tiles.isEmpty() && a.trayVisible && trayN < a.trayCap - 1 && loneTaps < 6) {
+                val lone = Vision.loneTiles(s.img)
+                if (lone.size in 1..2) {
+                    val r = lone[0]
+                    step++; loneTaps++
+                    Logger.log("#$step 收尾：一般偵測沒有牌，但盤面有 ${lone.size} 張圖片牌 ${r.joinToString(",", "[", "]")} → 點它（第 $loneTaps 次）截圖=${Logger.saveFrame(step, s.img)}")
+                    phases.time(PhaseClock.TAP) { tap((r[0] + r[2]) / 2f * s.k, (r[1] + r[3]) / 2f * s.k) }
+                    lastLevelTiles = lone.size; lastLevelAt = nowL; levelTaps++
+                    last = null; trayModel = null; prevSig = null
+                    Thread.sleep(600)
+                    Logger.log("  " + phases.stepReport())
+                    continue
+                }
+            }
+            if (noTray || (a.tiles.isEmpty() && (trayN == 0 || emptyStreak >= 3))) {
+                phases.flushNoStep(rest = PhaseClock.WAIT)
+                startCheck = false
                 pauseRecordingFrom(lastGameNs)
                 if (nonLevelSince == 0L) { nonLevelSince = System.currentTimeMillis(); nonLevelBacks = 0 }
                 if (idle == 0 && lastLevelTiles <= 4) {
-                    Logger.log("=== 過關？（離開關卡前只剩 $lastLevelTiles 張牌）")
-                    finishRecording(true, "win")
-                    postWin = true; primaryTaps = 0
-                    memory.reset()                    // 下一關版面不同
+                    // v2.7：要是真的玩過的一關（開局 6 張以上、有消過或點過幾次）才算過關；否則是誤判（非關卡畫面讀出幾張牌）
+                    if (levelPeak >= 6 && (pairs > 0 || levelTaps >= 3)) {
+                        stats.win(); saveLevelNo()
+                        Logger.log("=== 過關（離開關卡前只剩 $lastLevelTiles 張牌）：${stats.level?.let { "第 $it 關，" } ?: ""}用時 ${stats.levelMs(System.currentTimeMillis()) / 1000} 秒")
+                        Logger.log("  " + phases.levelSummary())
+                        Logger.log("  " + phases.runSummary())
+                        phases.newLevel()
+                        finishRecording(true, "win")
+                        postWin = true; primaryTaps = 0; wonLast = true
+                        memory.reset()                    // 下一關版面不同
+                        memTiles.reset()
+                    } else Logger.log("（離開關卡畫面，但這一關最多只有 $levelPeak 張牌、點了 $levelTaps 次 → 不算過關）")
                 }
                 // v2.1：過關後的結果畫面（Brilliant!）、Daily Victories、首頁「Level N」都只有一個主要按鈕 → 按它進下一關。
                 // v2.2（測試者 12/04「level 沒有按」）：首頁的橘色「Level N」只要畫面穩定 2 輪就按，不必剛過關（例如從首頁啟動、
@@ -965,7 +1248,11 @@ class BotService : AccessibilityService() {
                     step++
                     val fname = Logger.saveFrame(step, s.img)
                     primaryTaps++; lastPrimaryTap = now
-                    Logger.log("#$step 非關卡畫面：按${if (p.kind == Screens.Kind.GREEN) "綠色" else "橘色"}主要按鈕 ${p.b}（第 $primaryTaps 次）截圖=$fname")
+                    // v2.7：按鈕上的「Level N」→ 接下來進入的就是第 N 關
+                    val lvN = LevelOcr.read(s.img, p.b)
+                    if (lvN != null) stats.pendingLevel = lvN
+                    Logger.log("#$step 非關卡畫面：按${if (p.kind == Screens.Kind.GREEN) "綠色" else "橘色"}主要按鈕 ${p.b}（第 $primaryTaps 次）" +
+                        (if (lvN != null) "，按鈕上是 Level $lvN" else "") + (if (Screens.isHome(s.img)) "（首頁）" else "") + " 截圖=$fname")
                     tap(p.b.cx * s.k, p.b.cy * s.k)
                     prevSig = null
                     idle++
@@ -975,6 +1262,23 @@ class BotService : AccessibilityService() {
                 }
                 // v2.6：非關卡畫面卡住（不認得的彈窗、黑屏、按了 8 次仍進不去）：舊版會一直等下去。
                 // 90 秒沒有進展 → 按一次返回鍵（最多 2 次、間隔 90 秒）；之後仍卡住 → 重新開啟遊戲（30 分鐘最多 6 次）。
+                // v2.7：遊戲自己的彈窗（「Are you enjoying Vita Mahjong? / Rate Us」）：等 3 輪後點右上角紅色 X；絕不點 Rate Us
+                if (p == null && idle >= 3) {
+                    val x = Screens.dialogClose(s.img)
+                    if (x != null) {
+                        val key = (x.x / 16).toLong() * 10_000 + x.y / 16
+                        val c = dialogTaps[key] ?: 0
+                        if (c < 3) {
+                            dialogTaps[key] = c + 1
+                            step++
+                            Logger.log("#$step 非關卡畫面：遊戲彈窗 → 點右上角的 X (${x.x},${x.y})（第 ${c + 1} 次）截圖=${Logger.saveFrame(step, s.img)}")
+                            tap(x.x * s.k, x.y * s.k)
+                            prevSig = null; idle++
+                            Thread.sleep(1200)
+                            continue
+                        }
+                    }
+                }
                 val stuckFor = now - maxOf(nonLevelSince, lastPrimaryTap, nonLevelActAt)
                 if (stuckFor > 90_000) {
                     step++
@@ -1005,7 +1309,8 @@ class BotService : AccessibilityService() {
             nonLevelSince = 0L; nonLevelBacks = 0
             if (idle > 0) {
                 idle = 0; setBtn("■")
-                val wasWin = lastLevelTiles <= 4
+                val wasWin = wonLast || stats.pendingLevel != null
+                wonLast = false
                 if (wasWin) restarts = 0              // 重開上限是「每一關」[MAX_RESTARTS] 次，不是整段執行累計
                 if (wasWin) {
                     // v2.5 D：沒被遊戲確認的線上種類只在那一關用
@@ -1015,9 +1320,33 @@ class BotService : AccessibilityService() {
                 }
                 resetLevelState()
                 trayModel = if (trayN == 0) ArrayList() else null
+                if (wasWin || stats.levelStartMs == 0L) {
+                    val prevLv = stats.level
+                    stats.newLevel(System.currentTimeMillis()); saveLevelNo()
+                    phases.newLevel(); memTiles.reset()
+                    levelPeak = 0; levelTaps = 0; loneTaps = 0
+                    if (stats.level != prevLv || wasWin) Logger.log("=== 第 ${stats.level ?: "?"} 關開始")
+                }
                 Logger.log("回到關卡畫面（托盤 $trayN 張）" + if (wasWin) "，新關卡" else "")
             }
             postWin = false; primaryTaps = 0
+            lastLevelAt = System.currentTimeMillis()
+            if (stats.levelStartMs == 0L) { stats.newLevel(lastLevelAt); levelPeak = 0; levelTaps = 0 }
+            if (a.tiles.size > levelPeak) levelPeak = a.tiles.size
+            dialogTaps.clear()
+
+            // v2.7：開始時就在關卡中（或按了 ⟳）→ 重開 → 回首頁 → 重新進入：盤面從頭開始、從首頁讀出關卡編號
+            val doSync = syncRequested || (startCheck && prefs().getBoolean(SYNC_KEY, true))
+            startCheck = false
+            if (doSync) {
+                syncRequested = false
+                syncLevel(s.k, gen)
+                resetLevelState(); memTiles.reset(); phases.flushNoStep(rest = PhaseClock.WAIT)
+                postWin = true; primaryTaps = 0; wonLast = false
+                levelPeak = 0; levelTaps = 0
+                stats.levelStartMs = 0L
+                continue
+            }
 
             // 關卡畫面：這是遊戲本體（記下遊戲的 activity），開始／繼續錄影
             ads.markGame()
@@ -1051,6 +1380,31 @@ class BotService : AccessibilityService() {
                 Logger.log("  Revive 之後：牌=${a.tiles.size} 托盤=$trayN 張 托盤容量=${a.trayCap}（未經實機驗證的效果，請看這張截圖）")
             }
 
+            // ---- v2.7 記憶牌：翻兩張同種自動消去 → 探索還不知道圖案的 → 才交給規劃器
+            if (memNote.isNotEmpty()) Logger.log("  $memNote")
+            val freeOk = { i: Int -> a.tiles[i].free && black.none { b -> b.near(a.tiles[i]) } }
+            val memPick: Pair<Int, String>? = memTiles.pairTap(rf, freeOk, trayN, a.trayCap)
+                ?: (if (trayN <= a.trayCap - 2) memTiles.exploreTap(rf, freeOk)?.let { it to "翻開還不知道圖案的記憶牌" } else null)
+            if (memPick != null) {
+                val t = a.tiles[memPick.first]
+                step++
+                val wasUp = memTiles.faceUpL >= 0
+                val upTile = if (wasUp) a.tiles.firstOrNull { memTiles.isFaceUp(it) } else null
+                Logger.log("#$step 牌=${a.tiles.size} 托盤=$trayN/${a.trayCap} 記憶牌：${memPick.second} → 點 $t 截圖=${Logger.saveFrame(step, s.img)}")
+                Logger.log("  " + phases.stepReport())
+                if (!phases.time(PhaseClock.TAP) { tap(t.cx * s.k, t.cy * s.k) }) { Logger.log("  點擊未送達"); prevSig = null; continue }
+                val autoPair = upTile != null && memTiles.knownAt(t.l, t.t) >= 0 && memTiles.knownAt(t.l, t.t) == rf.type[a.tiles.indexOf(upTile)]
+                if (autoPair) pendingAuto = upTile!! to t
+                else { memTiles.noteFlip(t); pendingFlip = t }
+                levelTaps++; sinceProgress = 0
+                last = null                                  // 翻牌不進托盤：不能用「托盤 +1」核對
+                tapRect = intArrayOf(t.l, t.t, t.r, t.b)
+                tapFocus = focusSig(s.img, tapRect); tapAt = System.currentTimeMillis()
+                prevSig = null; prevFocus = null; stableRun = 0
+                phases.time(PhaseClock.AFTER_TAP) { Thread.sleep(POST_TAP_MS + if (autoPair) 400 else 150) }
+                continue
+            }
+
             step++
             beat("規劃")
             val t2 = System.currentTimeMillis()
@@ -1062,6 +1416,7 @@ class BotService : AccessibilityService() {
                 Plan(Status.RECHECK, null, -1, "規劃例外，重新截圖", "")
             }
             val tPlan = System.currentTimeMillis() - t2
+            phases.add(PhaseClock.PLAN, tPlan)
             // v2.5：可點但認不得的牌持續 5 步 → log 警告一次（它和壓在下面、夾在旁邊的牌都拿不到）
             run {
                 val now = a.tiles.indices.filter { a.tiles[it].free && rf.type[it] < 0 && black.none { b -> b.near(a.tiles[it]) } }
@@ -1075,11 +1430,13 @@ class BotService : AccessibilityService() {
                     }
                 }
             }
-            val fname = Logger.saveFrame(step, s.img)
+            val fname = phases.time(PhaseClock.LOG) { Logger.saveFrame(step, s.img) }
             val nowStep = System.currentTimeMillis()
             val gap = if (stepStart > 0) nowStep - stepStart else 0L
             stepStart = nowStep
             Logger.log("#$step 牌=${a.tiles.size}（格點補 ${a.tiles.size - a.seeds}） 托盤=$trayN unit=${a.unit} 分析=${tAnalyze}ms 辨識=${tRec}ms 規劃=${tPlan}ms 間隔=${gap}ms 截圖=$fname")
+            Logger.log("  " + phases.stepReport())
+            if (step % 50 == 0) Logger.log("  ★ " + phases.runSummary())
             Logger.log(plan.detail)
             Logger.log("  → [${plan.status}] ${plan.why}" + (plan.tile?.let { " 點(${it.l},${it.t}) 螢幕座標(${(it.cx * s.k).toInt()},${(it.cy * s.k).toInt()})" } ?: ""))
 
@@ -1135,14 +1492,29 @@ class BotService : AccessibilityService() {
                 continue
             }
             deadStreak = 0
-            if (!tap(pick.cx * s.k, pick.cy * s.k)) {
+            val pickIdx0 = a.tiles.indexOf(pick)
+            if (pickIdx0 >= 0 && rf.memBack[pickIdx0]) {
+                // v2.7：規劃器選了背面的記憶牌（已知圖案）：第一下只會翻開，下一輪它是翻開的牌，再點才送進托盤
+                if (!phases.time(PhaseClock.TAP) { tap(pick.cx * s.k, pick.cy * s.k) }) { prevSig = null; continue }
+                memTiles.noteFlip(pick); pendingFlip = pick
+                Logger.log("  （這是背面的記憶牌：這一下只會翻開，下一步再點）")
+                last = null; levelTaps++
+                tapRect = intArrayOf(pick.l, pick.t, pick.r, pick.b)
+                tapFocus = focusSig(s.img, tapRect); tapAt = System.currentTimeMillis()
+                prevSig = null; prevFocus = null; stableRun = 0
+                phases.time(PhaseClock.AFTER_TAP) { Thread.sleep(POST_TAP_MS + 150) }
+                continue
+            }
+            if (!memTiles.isFaceUp(pick)) memTiles.noteOtherTap()   // 點了別的牌：翻開的記憶牌會翻回去
+            if (!phases.time(PhaseClock.TAP) { tap(pick.cx * s.k, pick.cy * s.k) }) {
                 // 觸控／系統手勢可能取消 dispatchGesture。下一輪不把它算成一次選牌，
                 // 也不會污染托盤模型或把正常牌列進黑名單。
                 Logger.log("  點擊未送達，保留盤面等待重試")
                 prevSig = null
                 continue
             }
-            rechecks = 0
+            rechecks = 0; levelTaps++
+            if (memTiles.isFaceUp(pick)) memTiles.noteOtherTap()    // 翻開的記憶牌被送進托盤
             val iqTest = plan.status == Status.MATCH && IqBadge.same == null && (pick.badge || plan.type in badgeTray)
             if (iqTest) Logger.log("  （自動測試：IQ 加分牌和一般的同種牌能不能消去）")
             val pickIdx = a.tiles.indexOf(pick)
@@ -1153,7 +1525,7 @@ class BotService : AccessibilityService() {
             tapRect = intArrayOf(pick.l, pick.t, pick.r, pick.b)
             tapFocus = focusSig(s.img, tapRect); tapAt = System.currentTimeMillis()
             prevSig = null; prevFocus = null; stableRun = 0
-            Thread.sleep(POST_TAP_MS)
+            phases.time(PhaseClock.AFTER_TAP) { Thread.sleep(POST_TAP_MS) }
           } catch (e: Throwable) {
             if (e is InterruptedException) throw e
             consecutiveErrors++

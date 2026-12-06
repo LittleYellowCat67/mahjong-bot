@@ -19,7 +19,9 @@ class RecFrame(
     /** 被壓住、由部分牌面猜出來的 */
     val guessed: BooleanArray,
     /** 托盤每一格的辨識 */
-    val tray: List<TileBank.Recog>
+    val tray: List<TileBank.Recog>,
+    /** v2.7：記憶牌背面（[MemoryTiles.isBack]）：不辨識、不聚類，type 由 [MemoryTiles] 依記住的圖案填入 */
+    val memBack: BooleanArray = BooleanArray(a.tiles.size)
 ) {
     val n: Int get() = a.tiles.size
 }
@@ -66,8 +68,11 @@ object Recognizer {
         val guessed = BooleanArray(n)
         val next = ArrayList<Cached>()
         val pendNext = ArrayList<Pend>()
+        val memBack = BooleanArray(n)
         for ((i, t) in a.tiles.withIndex()) {
             val f = t.face ?: continue
+            // v2.7：記憶牌背面每張都一樣：不比對圖庫、不建立線上種類、不和別張「看起來一樣」配成一對
+            if (MemoryTiles.isBack(f)) { memBack[i] = true; continue }
             if (t.covered && t.coverUnknown) continue          // 壓在上面的牌看不到：看得到的範圍不可靠
             var r = lookup(t.l, t.t, f, next)
             // v2.2：圖片牌沒有米白色牌面、量不到邊（measured = false），只要和圖庫每一種都差很多（> [NEW_PICTURE_D]）也可以建立
@@ -94,7 +99,7 @@ object Recognizer {
         if (TileBank.loaded) {
             // v2.2：遮掉 IQ 緞帶、或邊上被上層牌稍微疊到的可點牌（牌面 ≥ 6 成看得到）也算，比較時只比兩張都看得到的格子
             val unk = a.tiles.indices.filter { i -> val t = a.tiles[i]; val f = t.face
-                f != null && !t.covered && f.visibleCells >= 0.6f * Face.W * Face.H && rec[i]?.sure != true }
+                f != null && !memBack[i] && !t.covered && f.visibleCells >= 0.6f * Face.W * Face.H && rec[i]?.sure != true }
             fun dm(x: Int, y: Int): Float { val fx = a.tiles[x].face!!; val fy = a.tiles[y].face!!
                 return TileBank.dist(fx.v, fy.v, Face.bothVisible(fx, fy)) }
             if (unk.size >= 2) {
@@ -129,6 +134,6 @@ object Recognizer {
         if (IqBadge.same == false) for (i in 0 until n) if (a.tiles[i].badge) type[i] = IqBadge.variant(type[i])
         val tray = a.tray.map { s -> lookup(1000 + s.index, 0, s.face, next) }
         cache = next; pending = pendNext
-        return RecFrame(a, rec, type, guessed, tray)
+        return RecFrame(a, rec, type, guessed, tray, memBack)
     }
 }

@@ -75,6 +75,9 @@ object Screens {
         val tans = findButtons(img, ::tan, img.h / 3, img.h * 5 / 6, minH = 70)
         for (g in greens) {
             val t = tans.firstOrNull { it.y0 - g.y1 in 0..90 && kotlin.math.abs(it.cx - g.cx) <= 40 && it.w >= g.w * 0.8f && it.w <= g.w * 1.25f } ?: continue
+            // v2.7：按鈕左右兩側要是彈窗的米色底（254,230,194）。log 085739 #463 過關後的轉盤畫面（綠「Collect x3」＋
+            // 橘「Collect」，黑底）被當成 Out of space，按了「Restart」而且算成一次重開。
+            if (!creamAt(img, g.x0 - 25, g.cy) || !creamAt(img, g.x1 + 25, g.cy)) continue
             // Free 標籤：Revive 右上角
             var free = 0
             for (y in maxOf(0, g.y0 - 40)..minOf(img.h - 1, g.y0 + 40)) for (x in maxOf(0, g.x1 - 70)..minOf(img.w - 1, g.x1 + 45))
@@ -82,6 +85,34 @@ object Screens {
             return OutOfSpace(g, t, free >= 120, free)
         }
         return null
+    }
+
+    private fun creamAt(img: Img, x: Int, y: Int): Boolean {
+        if (x !in 0 until img.w || y !in 0 until img.h) return false
+        val c = img.px[y * img.w + x]
+        val r = (c shr 16) and 255; val g = (c shr 8) and 255; val b = c and 255
+        return r > 225 && g > 200 && b > 160 && r - b in 25..90
+    }
+
+    /**
+     * v2.7：首頁（主畫面：Vita MAHJONG × Kung Fu Panda 木門背景）。只有首頁的「Level N」是畫面下方 3/4 以下的橘色大按鈕
+     * （實測 y 1265～1377）；過關畫面的「Level N」是綠色、在 y≈1140。畫面上不能有關卡托盤。
+     */
+    fun isHome(img: Img): Boolean {
+        val p = primaryButton(img) ?: return false
+        return p.kind == Kind.ORANGE && p.b.y0 >= img.h * 0.74f && !Vision.trayVisible(img)
+    }
+
+    /** v2.7：首頁或過關畫面上的關卡編號（讀不到 null） */
+    fun levelNumber(img: Img): Int? = primaryButton(img)?.let { LevelOcr.read(img, it.b) }
+
+    /**
+     * v2.7：遊戲彈窗（例如「Are you enjoying Vita Mahjong? / Rate Us」）右上角的紅色圓形 X。只找畫面中段
+     * （y 15%～60%），絕不點「Rate Us」等按鈕。
+     */
+    fun dialogClose(img: Img, avoid: List<Pair<Int, Int>> = emptyList()): AdX.Hit? {
+        val y0 = (img.h * 0.15f).toInt(); val y1 = (img.h * 0.60f).toInt()
+        return AdX.find(img, listOf(intArrayOf(img.w / 2, y0, img.w, y1)), avoid)
     }
 
     /**

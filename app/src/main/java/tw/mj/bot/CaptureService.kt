@@ -154,7 +154,11 @@ class CaptureService : Service() {
     fun startRecorder(): Boolean {
         if (recorder != null) return true
         if (width == 0) return false
-        return try { recorder = Recorder(this, width, height); true } catch (e: Throwable) { BotLog.add("recorder failed to start: $e"); false }
+        // v2.7：先試全解析度；編碼器不接受（少數機型的硬體編碼器尺寸限制）就退回一半
+        return try { recorder = Recorder(this, width, height); true } catch (e: Throwable) {
+            BotLog.add("recorder full-res failed: $e → half resolution")
+            try { recorder = Recorder(this, width, height, half = true); true } catch (e2: Throwable) { BotLog.add("recorder failed to start: $e2"); false }
+        }
     }
 
     /** take the recorder away right now (no more frames go into it); finish it later, off the main thread */

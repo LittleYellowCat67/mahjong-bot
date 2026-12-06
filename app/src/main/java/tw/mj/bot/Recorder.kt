@@ -3,7 +3,12 @@ package tw.mj.bot
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.Typeface
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
@@ -29,13 +34,20 @@ import java.util.Locale
  * 影片固定約 25 fps：每 [sampleNs] = 倍速 × 40 ms 取一張螢幕擷取畫面（5 倍 = 0.2 秒一張，和 v2.1 相同）；
  * 位元率依「每張約 50 KB」換算（5 倍 = 2 Mbit/s 實際時間，和 v2.1 相同），倍速很低時最多 4 Mbit/s。
  */
-class Recorder(private val ctx: Context, srcW: Int, srcH: Int) {
+/**
+ * v2.7：錄影時疊上去的東西（BotService 提供）。螢幕擷取會連懸浮視窗一起錄進去：控制列要抹掉，資訊面板換成每一張
+ * 都重畫的清楚版本（不再是半透明視窗疊在壓縮過的畫面上、文字糊掉）。座標是實際螢幕座標，[screenW] 用來換算。
+ */
+class RecOverlay(val masks: List<IntArray>, val lines: List<String>, val x: Int, val y: Int, val screenW: Int)
+
+class Recorder(private val ctx: Context, srcW: Int, srcH: Int, half: Boolean = false) {
     /** 縮時倍數：影片時間 = 實際時間 / speedup（設定頁填的值，1~100） */
     val speedup: Int = clampSpeed(ctx.getSharedPreferences("cfg", 0).getInt(SPEED_KEY, DEFAULT_SPEED))
     /** 截圖間隔（實際時間）：倍速 × 40 ms → 縮時後 25 fps */
     private val sampleNs: Long = speedup * 40_000_000L
-    private val outW = (srcW / 2) and -2
-    private val outH = (srcH / 2) and -2
+    // v2.7：全解析度（720×1600）。舊版縮成一半（360×800），牌面細節和文字都糊掉；編碼器不支援時才退回一半
+    private val outW = (if (half) srcW / 2 else srcW) and -2
+    private val outH = (if (half) srcH / 2 else srcH) and -2
     private val file = File(ctx.cacheDir, "rec_${SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())}.mp4")
     private val codec: MediaCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
     private val surface: Surface
@@ -78,13 +90,50 @@ class Recorder(private val ctx: Context, srcW: Int, srcH: Int) {
         const val MIN_SPEED = 1
         const val MAX_SPEED = 100
         fun clampSpeed(v: Int) = v.coerceIn(MIN_SPEED, MAX_SPEED)
+        /** v2.7：疊加層提供者（BotService 設定；null = 不疊） */
+        @Volatile var overlay: (() -> RecOverlay?)? = null
+
+    }
+
+    private val panelBg = Paint().apply { color = 0xA0000000.toInt(); isAntiAlias = true }
+    private val panelText = Paint().apply {
+        color = Color.WHITE; isAntiAlias = true
+        typeface = Typeface.MONOSPACE
+        setShadowLayer(2f, 1f, 1f, Color.BLACK)
+    }
+    private val maskPaint = Paint()
+    private val FILTER = Paint().apply { isFilterBitmap = true }
+
+    /** 疊加：抹掉懸浮視窗（用旁邊的顏色填滿）、畫上清楚的資訊面板 */
+    private fun drawOverlay(c: Canvas, bmp: Bitmap, srcW: Int, srcH: Int) {
+        val ov = try { overlay?.invoke() } catch (_: Throwable) { null } ?: return
+        val toSrc = srcW.toFloat() / ov.screenW.coerceAtLeast(1)
+        val sx = outW.toFloat() / srcW; val sy = outH.toFloat() / srcH
+        for (m in ov.masks) {
+            val x0 = (m[0] * toSrc).toInt(); val y0 = (m[1] * toSrc).toInt(); val x1 = (m[2] * toSrc).toInt(); val y1 = (m[3] * toSrc).toInt()
+            // 取遮罩上方（或下方）一點的顏色：多半是遊戲的底色
+            val px = ((x0 + x1) / 2).coerceIn(0, srcW - 1)
+            val py = (if (y0 - 6 >= 0) y0 - 6 else y1 + 6).coerceIn(0, srcH - 1)
+            maskPaint.color = try { bmp.getPixel(px, py) or 0xFF000000.toInt() } catch (_: Throwable) { Color.BLACK }
+            c.drawRect(x0 * sx, y0 * sy, x1 * sx, y1 * sy, maskPaint)
+        }
+        if (ov.lines.isEmpty()) return
+        val size = outW * 0.026f
+        panelText.textSize = size
+        val pad = size * 0.4f
+        val lineH = size * 1.25f
+        val w = ov.lines.maxOf { panelText.measureText(it) } + pad * 2
+        val h = lineH * ov.lines.size + pad * 2
+        val x = ov.x * toSrc * sx; val y = ov.y * toSrc * sy
+        c.drawRoundRect(RectF(x, y, x + w, y + h), size * 0.4f, size * 0.4f, panelBg)
+        for ((i, l) in ov.lines.withIndex()) c.drawText(l, x + pad, y + pad + lineH * i + size, panelText)
     }
 
     init {
         val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, outW, outH).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             // 編碼器看到的是「實際時間」的 25/倍速 fps：每張約 50 KB（5 倍 = 每秒 2 Mbit，縮時後影片約 10 Mbps）
-            setInteger(MediaFormat.KEY_BIT_RATE, (10_000_000 / speedup).coerceIn(100_000, 4_000_000))
+            setInteger(MediaFormat.KEY_BIT_RATE, RecMath.bitrate(speedup, outW * outH))
             // 和 v2.1 相同：填縮時後的 25 fps（1e9 × 倍速 / 截圖間隔）
             setInteger(MediaFormat.KEY_FRAME_RATE, (1_000_000_000L * speedup / sampleNs).toInt())
             // 關鍵影格間隔以實際時間計：2 × 倍速 秒 = 縮時後每 2 秒一張
@@ -135,7 +184,8 @@ class Recorder(private val ctx: Context, srcW: Int, srcH: Int) {
         lastFrameNs = now
         try {
             val c = try { surface.lockHardwareCanvas() } catch (e: Throwable) { surface.lockCanvas(null) }
-            c.drawBitmap(bmp, Rect(0, 0, srcW, srcH), Rect(0, 0, outW, outH), null)
+            c.drawBitmap(bmp, Rect(0, 0, srcW, srcH), Rect(0, 0, outW, outH), FILTER)
+            drawOverlay(c, bmp, srcW, srcH)
             surface.unlockCanvasAndPost(c)
             frames++
         } catch (e: Throwable) { BotLog.add("recorder frame failed: $e") }

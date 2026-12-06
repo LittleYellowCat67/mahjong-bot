@@ -182,7 +182,9 @@ class Analysis(
     /** v2.3：邊線偵測找到的張數（其餘是格點掃描補上的，見 [Tile.inferred]） */
     val seeds: Int = tiles.size,
     /** v2.3：格點掃描的結果（log 用；沒有執行時 null） */
-    val scan: LatticeScan.Result? = null
+    val scan: LatticeScan.Result? = null,
+    /** v2.7：畫面上有關卡的托盤（[Vision.trayVisible]） */
+    val trayVisible: Boolean = true
 ) {
     /** Vita 的 Out of space 彈窗內有 4 張縮小的托盤示意牌（unit≈77，正常盤面 101~108）。 */
     val looksLikeOutOfSpace: Boolean get() = seeds in 3..5 && unit < 90f
@@ -691,7 +693,7 @@ object Vision {
         }
 
         // 托盤的「圖片牌」後備判讀只在盤面上真的有牌時才用：首頁的「Vita」標誌剛好落在托盤格的位置，會被當成一張牌
-        return Analysis(w, h, unit, tiles, readTray(img, pictureFallback = tiles.size >= 2), trayCapacity(img), seeds.size, scan)
+        return Analysis(w, h, unit, tiles, readTray(img, pictureFallback = tiles.size >= 2), trayCapacity(img), seeds.size, scan, trayVisible(img))
     }
 
     /** IQ 緞帶的範圍（x0,y0,x1,y1），沒有緞帶回傳 null。只看牌的右上角：緞帶固定在那裡。 */
@@ -771,6 +773,77 @@ object Vision {
             n++; if (lum > 120) hit++
         }
         return n > 0 && hit >= 0.35f * n
+    }
+
+    /**
+     * v2.7：收尾用的後備偵測。整張圖片的牌（例如 12/06 截圖的杯子蛋糕牌）上緣沒有米白色牌面，一般的邊線偵測抓不到，
+     * 盤面只剩這種牌時會被當成「沒有牌」→ bot 停在「等待」。這裡在盤面範圍內找「不是綠色底色」的連通區塊，
+     * 大小像一張牌（寬 80～200、高 100～240、填滿 ≥ 70%）就回傳 [l,t,r,b]（寬 720 座標）。只在一般偵測沒有牌、托盤看得到時使用。
+     */
+    fun loneTiles(img: Img): List<IntArray> {
+        val w = img.w; val h = img.h; val step = 4
+        val y0 = 270; val y1 = h - 200
+        val gw = w / step; val gh = (y1 - y0) / step
+        if (gw <= 0 || gh <= 0) return emptyList()
+        val fg = BooleanArray(gw * gh)
+        for (gy in 0 until gh) for (gx in 0 until gw) {
+            val c = img.px[(y0 + gy * step) * w + gx * step]
+            val r = (c shr 16) and 255; val g = (c shr 8) and 255; val b = c and 255
+            // 盤面底色：綠／青綠（含花紋的深淺變化）
+            val bg = g >= r + 8 && g + 10 >= b && (r + g + b) / 3 < 150
+            fg[gy * gw + gx] = !bg
+        }
+        val seen = BooleanArray(fg.size)
+        val out = ArrayList<IntArray>()
+        val q = IntArray(fg.size)
+        for (s0 in fg.indices) {
+            if (!fg[s0] || seen[s0]) continue
+            var qh = 0; var qt = 0; q[qt++] = s0; seen[s0] = true
+            var minX = gw; var maxX = 0; var minY = gh; var maxY = 0; var n = 0
+            while (qh < qt) {
+                val c = q[qh++]; val cx = c % gw; val cy = c / gw; n++
+                if (cx < minX) minX = cx; if (cx > maxX) maxX = cx; if (cy < minY) minY = cy; if (cy > maxY) maxY = cy
+                if (cx > 0 && fg[c - 1] && !seen[c - 1]) { seen[c - 1] = true; q[qt++] = c - 1 }
+                if (cx < gw - 1 && fg[c + 1] && !seen[c + 1]) { seen[c + 1] = true; q[qt++] = c + 1 }
+                if (cy > 0 && fg[c - gw] && !seen[c - gw]) { seen[c - gw] = true; q[qt++] = c - gw }
+                if (cy < gh - 1 && fg[c + gw] && !seen[c + gw]) { seen[c + gw] = true; q[qt++] = c + gw }
+            }
+            val bw = (maxX - minX + 1) * step; val bh = (maxY - minY + 1) * step
+            val fill = n.toFloat() / ((maxX - minX + 1) * (maxY - minY + 1))
+            if (bw in 80..200 && bh in 100..240 && fill >= 0.7f && bh > bw)
+                out.add(intArrayOf(minX * step, y0 + minY * step, (maxX + 1) * step, y0 + (maxY + 1) * step))
+        }
+        return out
+    }
+
+    /**
+     * v2.7：畫面上有沒有關卡的托盤（上方的深棕色 4 格框）。只有關卡畫面有；過關畫面、首頁、配對對手、
+     * 廣告結束畫面都沒有。log 085739：這些畫面上偶爾讀到 1 張「牌」（截圖預覽縮圖、頭像），舊版就當成新關卡
+     * 開始錄影，下一張圖又判「過關？」，存下一堆 0 秒的影片。
+     * 判斷：托盤框右邊的橘色直邊（y 180／207／235 至少兩列），邊的左側是托盤內部（深棕或牌），右側是綠色桌面（綠 ≥ 紅）。
+     */
+    fun trayVisible(img: Img): Boolean {
+        if (img.w < 700 || img.h < 300) return false
+        var rows = 0
+        for (y in intArrayOf(180, 207, 235)) {
+            var hit = false
+            for (x in 505 until 560) {
+                val c = img.px[y * img.w + x]
+                val r = (c shr 16) and 255; val g = (c shr 8) and 255; val b = c and 255
+                // 橘色邊；托盤 3 張時的綠色光暈；部分活動關卡的藍色光暈
+                val border = (r in 105..185 && g in 60..130 && b in 15..95 && r - b > 45) || (g > 170 && r < 150 && b < 130 && g - r > 60) ||
+                    (b > 200 && g > 150 && r < 120) || (b > 170 && r > 130 && g < 100)
+                if (!border) continue
+                val o = img.px[y * img.w + minOf(img.w - 1, x + 14)]
+                val or = (o shr 16) and 255; val og = (o shr 8) and 255
+                val ins = img.px[y * img.w + x - 14]
+                val ir = (ins shr 16) and 255; val ig = (ins shr 8) and 255; val ib = ins and 255
+                val inside = (ir * 299 + ig * 587 + ib * 114) / 1000 < 120 || (ir > 190 && ig > 190 && ib > 180) || ig - ir > 40 || ib - ir > 40 || (ib > 70 && ir > 50 && ig < 30)
+                if (og >= or && inside) { hit = true; break }
+            }
+            if (hit) rows++
+        }
+        return rows >= 2
     }
 
     /**
