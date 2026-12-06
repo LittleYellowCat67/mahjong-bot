@@ -2,10 +2,13 @@ package tw.mj.bot
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.hardware.HardwareBuffer
 import android.os.Handler
 import android.os.Looper
 import android.view.Display
@@ -13,6 +16,7 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.TextView
 import android.widget.Toast
 import android.view.WindowManager.LayoutParams
@@ -55,15 +59,101 @@ class BotService : AccessibilityService() {
         const val POLL_FAST_MS = 120L
         const val POLL_SLOW_MS = 350L
         const val POST_TAP_MS = 250L
+
+        /** v2.6：bot 是否正在執行（App 畫面用：執行中不能清除學到的新牌） */
+        @Volatile var isRunning = false; private set
+        /** v2.6 設定鍵：程序被系統關掉後自動繼續（預設開） */
+        const val AUTO_RESUME_KEY = "autoResume"
+        /** v2.6 設定鍵：遊戲不在前景（桌面、商店）太久時自動開回遊戲；廣告關不掉時重開遊戲畫面（預設開） */
+        const val RELAUNCH_KEY = "relaunch"
+        /** 執行中的標記（程序被系統關掉時留著，下次服務連上時據此自動繼續） */
+        private const val WAS_RUNNING = "wasRunning"
+        /** 主迴圈多久沒有心跳就由看門狗重新啟動 */
+        const val WATCHDOG_MS = 90_000L
+        /** 執行中最後一次記錄「還活著」的時間 */
+        private const val ALIVE_AT = "aliveAt"
     }
 
     override fun onServiceConnected() {
+        // v2.6：先裝崩潰攔截，再做其他事（之後任何執行緒沒接住的例外都會寫進 log）
+        Diag.installCrashHandler(this)
         Logger.init(this)
+        val exit = Diag.logExitReasons(this)
         ads = AdCloser(this)
+        val (rw, rh) = Screen.real(this)
+        ads.setScreen(rw, rh)
         loadBank()
         IqBadge.fromPref(prefs().getInt(IqBadge.PREF_KEY, 0))
         Logger.log("IQ 加分牌：${IqBadge.describe()}")
-        addOverlay()
+        Logger.log("螢幕：實際 ${rw}x$rh（displayMetrics ${resources.displayMetrics.widthPixels}x${resources.displayMetrics.heightPixels}）")
+        addOverlay(rw, rh)
+        main.removeCallbacks(watchdog)
+        main.postDelayed(watchdog, 10_000)
+        maybeAutoResume(exit)
+    }
+
+    // ---------- v2.6：自動繼續、看門狗 ----------
+
+    /** 主迴圈每一輪更新（看門狗用）；phase = 目前在做什麼（卡住時寫進 log） */
+    @Volatile private var lastBeat = 0L
+    @Volatile private var phase = ""
+    private var lastWatchdogFire = 0L
+    private fun beat(p: String) { lastBeat = System.currentTimeMillis(); phase = p }
+
+    private var lastAliveSave = 0L
+    private val watchdog: Runnable = object : Runnable {
+        override fun run() {
+            try {
+                val now = System.currentTimeMillis()
+                // 執行中每 30 秒記一次「還活著」：被關掉後重新連上時，太久以前的執行不自動繼續
+                if (running && now - lastAliveSave > 30_000) { lastAliveSave = now; prefs().edit().putLong(ALIVE_AT, now).apply() }
+                if (running && lastBeat > 0 && now - lastBeat > WATCHDOG_MS && now - lastWatchdogFire > WATCHDOG_MS) {
+                    lastWatchdogFire = now
+                    Logger.log("看門狗：主迴圈 ${(now - lastBeat) / 1000} 秒沒有動作（最後在：$phase）→ 重新啟動主迴圈")
+                    startLoop("看門狗重新啟動")
+                }
+            } catch (_: Throwable) {}
+            main.postDelayed(this, 10_000)
+        }
+    }
+
+    private val autoResume = Runnable {
+        try {
+            if (!running) {
+                Logger.log("=== 自動繼續（上次執行中程序被關掉）")
+                toast("MahjongBot：自動繼續")
+                startLoop("自動繼續")
+            }
+        } catch (t: Throwable) { Logger.log("自動繼續失敗：$t") }
+    }
+
+    /**
+     * 上次執行中、程序卻被關掉（崩潰、被系統或手機管家清掉）→ 8 秒後自動按 ▶。
+     * 使用者自己停止、或在設定裡關掉無障礙服務（會呼叫 onDestroy）都不會自動繼續。30 分鐘內最多 3 次，避免一直重複崩潰。
+     */
+    private fun maybeAutoResume(exit: String?) {
+        val p = prefs()
+        if (!p.getBoolean(WAS_RUNNING, false)) return
+        if (!p.getBoolean(AUTO_RESUME_KEY, true)) { Logger.log("上次執行中被關掉；設定為不自動繼續"); p.edit().putBoolean(WAS_RUNNING, false).apply(); return }
+        val now = System.currentTimeMillis()
+        // 手機剛開機（服務在開機時連上）、或上次執行已經是很久以前：不自動繼續（不要開機後自己打開遊戲）
+        if (android.os.SystemClock.elapsedRealtime() < 180_000L) {
+            Logger.log("上次執行中被關掉，但手機剛開機 → 不自動繼續"); p.edit().putBoolean(WAS_RUNNING, false).apply(); return
+        }
+        val alive = p.getLong(ALIVE_AT, 0L)
+        if (alive > 0 && now - alive > 15 * 60_000L) {
+            Logger.log("上次執行中被關掉，但那已經是 ${(now - alive) / 60_000} 分鐘前 → 不自動繼續"); p.edit().putBoolean(WAS_RUNNING, false).apply(); return
+        }
+        val recent = (p.getString("resumes", "") ?: "").split(',').mapNotNull { it.toLongOrNull() }.filter { now - it < 30 * 60_000L }
+        if (recent.size >= 3) {
+            Logger.log("上次執行中被關掉，但 30 分鐘內已自動繼續 ${recent.size} 次 → 這次不自動繼續（請看 log 裡的崩潰訊息）")
+            p.edit().putBoolean(WAS_RUNNING, false).apply()
+            toast("MahjongBot 一直被關掉，已停止自動繼續")
+            return
+        }
+        p.edit().putString("resumes", (recent + now).joinToString(",")).apply()
+        Logger.log("上次執行中被關掉${exit?.let { "（$it）" } ?: ""} → 8 秒後自動繼續（按 ▶／■ 可取消）")
+        main.postDelayed(autoResume, 8000)
     }
 
     /** v2.1：執行中學到的新牌（圖庫沒有的圖案）存在這裡，重開、換關、重新啟動都沿用 */
@@ -89,29 +179,40 @@ class BotService : AccessibilityService() {
         } catch (e: Throwable) { Logger.log("學到的新牌讀取失敗：$e（略過，重新學）") }
     }
 
-    /** 有變更才存；先寫暫存檔再改名，存到一半被關掉也不會留下壞檔。 */
+    /**
+     * 有變更才存；先寫暫存檔再改名，存到一半被關掉也不會留下壞檔。
+     * v2.6：log 寫「實際存了幾種」（只存遊戲確認過的）；舊版寫全部線上種類數，和下次讀回的數字對不上（19 vs 18）。
+     */
     private fun saveLearned() {
         if (!TileBank.onlineDirty) return
         try {
             val tmp = java.io.File(filesDir, "$LEARNED_FILE.tmp")
-            tmp.outputStream().use { TileBank.saveOnline(it) }
+            val n = tmp.outputStream().use { TileBank.saveOnline(it) }
             if (!tmp.renameTo(learnedFile())) { learnedFile().delete(); tmp.renameTo(learnedFile()) }
-            Logger.log("學到的新牌已存檔：${TileBank.onlineClasses} 種")
+            Logger.log("學到的新牌已存檔：$n 種（遊戲確認過的；這一關暫用、還沒確認的 ${TileBank.onlineClasses - n} 種不存）")
         } catch (e: Throwable) { Logger.log("學到的新牌存檔失敗：$e") }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && ::ads.isInitialized) {
-            val p = event.packageName?.toString() ?: return
-            ads.onWindow(p, event.className?.toString() ?: "", System.currentTimeMillis())
-        }
+        // v2.6：主執行緒上的例外會讓整個程序結束 → 全部接住
+        try {
+            if (event?.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && ::ads.isInitialized) {
+                val p = event.packageName?.toString() ?: return
+                ads.onWindow(p, event.className?.toString() ?: "", System.currentTimeMillis())
+            }
+        } catch (t: Throwable) { Logger.log("無障礙事件處理失敗：$t") }
     }
     override fun onInterrupt() {}
 
     override fun onDestroy() {
+        // 走到這裡 = 服務被正常關掉（使用者在設定裡關掉無障礙服務等）：不要自動繼續
+        try { prefs().edit().putBoolean(WAS_RUNNING, false).apply() } catch (_: Throwable) {}
+        main.removeCallbacks(watchdog); main.removeCallbacks(autoResume)
+        if (running) Logger.log("=== 無障礙服務被關掉，bot 停止")
         saveLearned()
-        running = false
+        running = false; isRunning = false
         loopGen.incrementAndGet()
+        try { setRecording(false); finishRecording(true, "stop") } catch (_: Throwable) {}
         btn?.let { runCatching { (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(it) } }
         exec.shutdownNow()
         super.onDestroy()
@@ -119,7 +220,7 @@ class BotService : AccessibilityService() {
 
     // ---------- 可拖動的開關按鈕 ----------
 
-    private fun addOverlay() {
+    private fun addOverlay(realW: Int, realH: Int) {
         val wm = getSystemService(WINDOW_SERVICE) as WindowManager
         val v = TextView(this).apply {
             text = "▶"
@@ -138,8 +239,9 @@ class BotService : AccessibilityService() {
             flags = flags or LayoutParams.FLAG_KEEP_SCREEN_ON
             gravity = Gravity.TOP or Gravity.START
             // 預設放在下方「洗牌」和「提示」按鈕中間：bot 不會點那裡，也不在廣告四個角落（不會擋住廣告的關閉鈕）
-            x = (resources.displayMetrics.widthPixels * 0.33f).toInt()
-            y = (resources.displayMetrics.heightPixels * 0.915f).toInt()
+            // v2.6：用實際螢幕高度。舊版用 displayMetrics（vivo 是 1457 而不是 1600），按鈕落在 y≈1333，蓋到盤面最下面一排牌
+            x = (realW * 0.33f).toInt()
+            y = (realH * 0.915f).toInt()
         }
         var downX = 0f; var downY = 0f; var startX = 0; var startY = 0; var dragging = false
         v.setOnTouchListener { _, e ->
@@ -159,42 +261,52 @@ class BotService : AccessibilityService() {
             }
             true
         }
-        wm.addView(v, lp)
-        btn = v
+        try { wm.addView(v, lp); btn = v } catch (t: Throwable) { Logger.log("懸浮按鈕加不上去：$t") }
     }
 
     private fun setBtn(s: String) = main.post { btn?.text = s }
     private fun toast(s: String) = main.post { Toast.makeText(this, s, Toast.LENGTH_LONG).show() }
 
     private fun toggle() {
+        main.removeCallbacks(autoResume)
         if (running) {
-            running = false
+            running = false; isRunning = false
             loopGen.incrementAndGet()
+            prefs().edit().putBoolean(WAS_RUNNING, false).apply()
             setBtn("▶")
             Logger.log("=== 手動停止")
             saveLearned()
             setRecording(false)
             finishRecording(true, "stop")
-        } else {
-            running = true
-            val gen = loopGen.incrementAndGet()
-            setBtn("■")
-            Logger.log("===== 開始 ===== v${BuildInfo.VERSION}")
-            Thread({
-                runCatching { loop(gen) }.onFailure {
-                    Logger.log("例外：" + it.stackTraceToString())
-                    toast("例外：${it.javaClass.simpleName}: ${it.message}")
-                }
-                if (loopGen.get() == gen) { running = false; setBtn("▶") }
-            }, "bot-loop-$gen").start()
-        }
+        } else startLoop("開始")
+    }
+
+    /** v2.6：開始（或由看門狗、自動繼續重新開始）一個新的主迴圈；舊的迴圈看到代數不同就會結束 */
+    private fun startLoop(why: String) {
+        running = true; isRunning = true
+        val gen = loopGen.incrementAndGet()
+        lastBeat = System.currentTimeMillis(); phase = "啟動"
+        prefs().edit().putBoolean(WAS_RUNNING, true).putLong(ALIVE_AT, lastBeat).apply()
+        setBtn("■")
+        Logger.log("===== $why ===== v${BuildInfo.VERSION}")
+        Thread({
+            runCatching { loop(gen) }.onFailure {
+                Logger.log("例外：" + it.stackTraceToString())
+                toast("例外：${it.javaClass.simpleName}: ${it.message}")
+            }
+            if (loopGen.get() == gen) {
+                running = false; isRunning = false; setBtn("▶")
+                try { prefs().edit().putBoolean(WAS_RUNNING, false).apply() } catch (_: Throwable) {}
+            }
+        }, "bot-loop-$gen").start()
     }
 
     private fun stop(reason: String) {
         Logger.log("=== 停止：$reason")
         saveLearned()
-        running = false
+        running = false; isRunning = false
         loopGen.incrementAndGet()
+        prefs().edit().putBoolean(WAS_RUNNING, false).apply()
         setBtn("▶")   // v2.1：自動停止後按鈕要回到 ▶（舊版停在 ■，看起來像還在跑）
         setRecording(false)
         finishRecording(true, "stop")
@@ -203,41 +315,72 @@ class BotService : AccessibilityService() {
 
     // ---------- 截圖 / 點擊 ----------
 
+    /**
+     * 無障礙截圖。v2.6：
+     *  - 回呼在 [exec] 執行緒上跑，舊版沒有 try/catch：轉換失敗（記憶體不足、硬體緩衝區格式不支援…）丟出的例外沒人接住，
+     *    整個程序會結束 —— 12/05 兩次在廣告中程序消失時，螢幕擷取都已停止、正好全靠這條路截圖。
+     *  - 超過 3 秒才回來的結果，舊版留下一張沒人回收的 4.6 MB 點陣圖；現在由回呼自己回收。
+     *  - 硬體緩衝區一定關閉。
+     */
     private fun capture(): Bitmap? {
         val latch = CountDownLatch(1)
-        var out: Bitmap? = null
-        takeScreenshot(Display.DEFAULT_DISPLAY, exec, object : TakeScreenshotCallback {
-            override fun onSuccess(r: ScreenshotResult) {
-                val hb = r.hardwareBuffer
-                val hw = Bitmap.wrapHardwareBuffer(hb, r.colorSpace)
-                out = hw?.copy(Bitmap.Config.ARGB_8888, false)
-                hw?.recycle()
-                hb.close()
-                latch.countDown()
-            }
-            override fun onFailure(code: Int) {
-                Logger.log("截圖失敗 code=$code")
-                latch.countDown()
-            }
-        })
-        latch.await(3, TimeUnit.SECONDS)
-        return out
+        // 0 = 等待中、1 = 已交付、2 = 已放棄（逾時）
+        val state = AtomicInteger(0)
+        val box = arrayOfNulls<Bitmap>(1)
+        try {
+            takeScreenshot(Display.DEFAULT_DISPLAY, exec, object : TakeScreenshotCallback {
+                override fun onSuccess(r: ScreenshotResult) {
+                    var hb: HardwareBuffer? = null
+                    try {
+                        hb = r.hardwareBuffer
+                        val hw = Bitmap.wrapHardwareBuffer(hb, r.colorSpace)
+                        val bmp = try { hw?.copy(Bitmap.Config.ARGB_8888, false) } finally { hw?.recycle() }
+                        if (state.compareAndSet(0, 1)) box[0] = bmp else bmp?.recycle()
+                    } catch (t: Throwable) {
+                        Logger.log("截圖轉換失敗：$t")
+                    } finally {
+                        try { hb?.close() } catch (_: Throwable) {}
+                        latch.countDown()
+                    }
+                }
+                override fun onFailure(code: Int) {
+                    try { Logger.log("截圖失敗 code=$code") } finally { latch.countDown() }
+                }
+            })
+        } catch (t: Throwable) {
+            Logger.log("無法要求截圖：$t")
+            return null
+        }
+        if (!latch.await(3, TimeUnit.SECONDS)) {
+            if (state.compareAndSet(0, 2)) { Logger.log("截圖 3 秒沒有回來，略過這張"); return null }
+            latch.await(500, TimeUnit.MILLISECONDS)     // 剛好在這時交付
+        }
+        return box[0]
     }
 
     /** 回傳手勢是否由系統完成；取消的手勢絕不能當成已點到牌。 */
     private fun tap(x: Float, y: Float): Boolean {
-        val p = Path().apply { moveTo(x, y) }
-        val g = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(p, 0, 60))
-            .build()
-        val latch = CountDownLatch(1)
-        var completed = false
-        dispatchGesture(g, object : GestureResultCallback() {
-            override fun onCompleted(d: GestureDescription?) { completed = true; latch.countDown() }
-            override fun onCancelled(d: GestureDescription?) { Logger.log("手勢被取消 ($x,$y)"); latch.countDown() }
-        }, null)
-        return latch.await(2, TimeUnit.SECONDS) && completed
+        // v2.6：座標夾在螢幕內（負數座標會讓 GestureDescription 丟出例外）
+        val (rw, rh) = screenReal
+        val px = x.coerceIn(1f, (rw - 1).toFloat().coerceAtLeast(1f)); val py = y.coerceIn(1f, (rh - 1).toFloat().coerceAtLeast(1f))
+        return try {
+            val p = Path().apply { moveTo(px, py) }
+            val g = GestureDescription.Builder()
+                .addStroke(GestureDescription.StrokeDescription(p, 0, 60))
+                .build()
+            val latch = CountDownLatch(1)
+            val completed = java.util.concurrent.atomic.AtomicBoolean(false)
+            val sent = dispatchGesture(g, object : GestureResultCallback() {
+                override fun onCompleted(d: GestureDescription?) { completed.set(true); latch.countDown() }
+                override fun onCancelled(d: GestureDescription?) { Logger.log("手勢被取消 ($px,$py)"); latch.countDown() }
+            }, null)
+            if (!sent) { Logger.log("手勢送不出去 ($px,$py)"); return false }
+            latch.await(2, TimeUnit.SECONDS) && completed.get()
+        } catch (t: Throwable) { Logger.log("手勢失敗 ($px,$py)：$t"); false }
     }
+
+    /** v2.6：實際螢幕尺寸（第一次用到時查詢） */
+    private val screenReal: Pair<Int, Int> by lazy { Screen.real(this) }
 
     // ---------- 錄影（沿用 JellyBot 規則：只錄關卡畫面；廣告、彈窗、過場剪掉；輸掉的那局刪除，過關和手動停止保留） ----------
 
@@ -275,15 +418,121 @@ class BotService : AccessibilityService() {
         }.start()
     }
 
-    /** 全螢幕畫面：有開螢幕擷取（MediaProjection）就用它，沒有就用無障礙截圖。 */
+    /**
+     * 全螢幕畫面：有開螢幕擷取（MediaProjection）就用它，沒有就用無障礙截圖。
+     * v2.6：螢幕擷取連續 8 張全黑（vivo 的「已遮擋隱私應用程式」等會把共用畫面遮掉）而無障礙截圖正常時，
+     * 改用無障礙截圖 2 分鐘，並在 log 說明。
+     */
+    private var projBlank = 0
+    private var preferA11yUntil = 0L
     private fun fullImg(): Img? {
-        CaptureService.instance?.grab()?.let { return it }
+        val cap = CaptureService.instance
+        if (cap != null && System.currentTimeMillis() >= preferA11yUntil) {
+            val g = cap.grab()
+            if (g != null) {
+                if (!g.looksBlank()) { projBlank = 0; return g }
+                if (++projBlank < 8) return g         // 廣告載入、轉場時短暫全黑是正常的
+                projBlank = 0
+                val a = a11yImg()
+                if (a != null && !a.looksBlank()) {
+                    preferA11yUntil = System.currentTimeMillis() + 120_000
+                    Logger.log("螢幕擷取連續 8 張全黑，無障礙截圖卻正常 → 2 分鐘內改用無障礙截圖（螢幕共用可能被系統遮擋；vivo 請在通知欄按「繼續共用」）")
+                    return a
+                }
+                return g
+            }
+        }
+        return a11yImg()
+    }
+
+    private fun a11yImg(): Img? {
         val b = capture() ?: return null
-        val px = IntArray(b.width * b.height)
-        b.getPixels(px, 0, b.width, 0, 0, b.width, b.height)
-        val img = Img(b.width, b.height, px)
-        b.recycle()
-        return img
+        return try {
+            val px = IntArray(b.width * b.height)
+            b.getPixels(px, 0, b.width, 0, 0, b.width, b.height)
+            Img(b.width, b.height, px)
+        } finally { b.recycle() }
+    }
+
+    // ---------- v2.6：把遊戲叫回前景 ----------
+
+    private var lastLaunchAt = 0L
+    private val launchTimes = ArrayDeque<Long>()
+    private var launchLimitLogAt = 0L
+
+    /** 預設桌面 App 的套件名稱（vivo：com.android.launcher3） */
+    private val homePkg: String by lazy {
+        try {
+            @Suppress("DEPRECATION")
+            packageManager.resolveActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), 0)?.activityInfo?.packageName ?: ""
+        } catch (_: Throwable) { "" }
+    }
+
+    private fun relaunchAllowed() = prefs().getBoolean(RELAUNCH_KEY, true)
+
+    /** 在迴圈執行緒上等待；停止或換代時提早結束（回傳 false） */
+    private fun nap(ms: Long, gen: Int): Boolean {
+        val end = System.currentTimeMillis() + ms
+        while (System.currentTimeMillis() < end) {
+            if (!running || loopGen.get() != gen) return false
+            Thread.sleep(minOf(250L, end - System.currentTimeMillis()).coerceAtLeast(1L))
+        }
+        return true
+    }
+
+    /**
+     * v2.6：把遊戲叫回前景（BlockBlastBot v3.11 的作法）：送啟動 Intent，4 秒後前景還不是遊戲 → 回桌面點遊戲圖示。
+     * hard = 先結束遊戲工作中的所有畫面（包括卡住的廣告畫面）再開。30 分鐘內最多 6 次。
+     */
+    private fun relaunchGame(hard: Boolean, why: String, gen: Int): Boolean {
+        val pkg = ads.gamePkg
+        if (pkg.isEmpty()) { Logger.log("想重新開啟遊戲（$why），但還不知道遊戲是哪個 App（要先進過一次關卡）"); return false }
+        val now = System.currentTimeMillis()
+        while (launchTimes.isNotEmpty() && now - launchTimes.first() > 30 * 60_000L) launchTimes.removeFirst()
+        if (launchTimes.size >= 6) {
+            if (now - launchLimitLogAt > 60_000) { launchLimitLogAt = now; Logger.log("30 分鐘內已重新開啟遊戲 6 次，先不再重開（$why）") }
+            return false
+        }
+        launchTimes.addLast(now); lastLaunchAt = now
+        ads.grace(now + 30_000)
+        Logger.log("=== 重新開啟遊戲（${if (hard) "先關掉遊戲的畫面再開" else "叫回前景"}）：$why")
+        setBtn("■ 開遊戲")
+        pauseRecordingFrom(System.nanoTime())
+        var sent = false
+        try {
+            val i = packageManager.getLaunchIntentForPackage(pkg)
+            if (i != null) {
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or (if (hard) Intent.FLAG_ACTIVITY_CLEAR_TASK else Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED))
+                startActivity(i); sent = true
+            } else Logger.log("  找不到 $pkg 的啟動畫面")
+        } catch (t: Throwable) { Logger.log("  啟動 Intent 失敗：$t") }
+        if (!nap(4000, gen)) return sent
+        if (ads.fgPkg == pkg) { Logger.log("  遊戲已回到前景（啟動 Intent）"); return true }
+        // vivo 等手機可能擋「從背景開啟畫面」：回桌面、用手勢點遊戲圖示
+        performGlobalAction(GLOBAL_ACTION_HOME)
+        if (!nap(1500, gen)) return sent
+        Logger.log("  啟動 Intent ${if (sent) "送出了但前景是 ${ads.fgPkg}" else "送不出去"} → 回桌面點圖示：${clickLauncherIcon(pkg)}")
+        nap(3000, gen)
+        return true
+    }
+
+    /** 在桌面找遊戲圖示（文字或說明等於 App 名稱）並用手勢點它 */
+    private fun clickLauncherIcon(pkg: String): String {
+        val label = try { packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString().trim() } catch (_: Throwable) { "" }
+        if (label.isEmpty()) return "不知道 App 名稱"
+        val root = try { rootInActiveWindow } catch (_: Throwable) { null } ?: return "讀不到桌面"
+        val q = ArrayDeque<AccessibilityNodeInfo>(); q.add(root); var seen = 0
+        while (q.isNotEmpty() && seen < 800) {
+            val n = q.removeFirst(); seen++
+            for (i in 0 until n.childCount) n.getChild(i)?.let { q.add(it) }
+            val t = (n.text ?: n.contentDescription)?.toString()?.trim() ?: continue
+            if (!t.equals(label, ignoreCase = true)) continue
+            val r = Rect(); n.getBoundsInScreen(r)
+            if (r.isEmpty) continue
+            tap(r.exactCenterX(), r.exactCenterY())
+            return "點了「$label」(${r.centerX()},${r.centerY()})"
+        }
+        return "桌面第一頁找不到「$label」"
     }
 
     /** 縮放到寬 720 的分析畫面與換算回螢幕座標的倍率。v2.0：全程用 Img，不再建立兩份 Bitmap。 */
@@ -401,6 +650,7 @@ class BotService : AccessibilityService() {
         var rechecks = 0          // 連續「重新辨識」次數（不算進重開）
         var deadStreak = 0        // 連續「規則上沒有安全的步」次數
         var deadSig: IntArray? = null
+        var emptyStreak = 0       // v2.6：連續幾次分析盤面上一張牌都沒有
         var sinceProgress = 0     // 距離上一次成功點擊的分析輪數（防呆：卡住太久才重開）
 
         var lastLevelTiles = 99
@@ -448,10 +698,23 @@ class BotService : AccessibilityService() {
         }
 
         var consecutiveErrors = 0  // v2.1：單一輪的例外不再讓整個 bot 停止（連續 5 次才停）
+        // v2.6：前景不是遊戲的起始時間、螢幕擷取是否還在、非關卡畫面卡住的處理
+        var notGameSince = 0L
+        var hadCapture = CaptureService.instance != null
+        var nonLevelSince = 0L        // 這一段非關卡畫面從什麼時候開始
+        var nonLevelActAt = 0L        // 上一次在非關卡畫面做補救（返回鍵、重開遊戲）的時間
+        var nonLevelBacks = 0
         while (running && loopGen.get() == gen) {
           try {
+            beat("輪詢")
             // v2.1：有螢幕擷取（MediaProjection）時截圖不限次數 → 輪詢間隔 120 ms；只有無障礙截圖時維持 350 ms（系統限制）
             val fast = CaptureService.instance != null
+            if (hadCapture && !fast) {
+                // v2.6：螢幕擷取在執行中被停掉（12/05 23:06 vivo 的「已遮擋隱私應用程式」）：說清楚，不再默默變慢
+                Logger.log("螢幕擷取被停止了（系統或使用者停止了螢幕共用）→ 改用無障礙截圖（較慢）、這段不錄影；要恢復請回 App 再按「開始螢幕擷取」")
+                toast("螢幕擷取被停止：改用無障礙截圖，不錄影")
+            }
+            hadCapture = fast
             Thread.sleep(if (fast) POLL_FAST_MS else POLL_SLOW_MS)
 
             // ---- 廣告／商店（沿用 JellyBot 的 AdCloser）：一定在遊戲邏輯之前
@@ -459,13 +722,20 @@ class BotService : AccessibilityService() {
             if (prefs().getBoolean("adClose", true)) {
                 val ctx = ads.context(tNow)
                 if (ctx != AdCloser.Ctx.NONE) {
+                    beat("廣告")
+                    nonLevelSince = 0L          // 廣告時間不算在「非關卡畫面卡住」裡
                     pauseRecordingFrom(System.nanoTime() - 300_000_000L)
                     val img = fullImg()
                     val d = ads.step(ctx, img, tNow) { x, y -> tap(x.toFloat(), y.toFloat()) }
-                    if (d < 0) { stop(ads.lastNote); break }
-                    setBtn("■ 廣告")
                     prevSig = null; last = null
-                    Thread.sleep(d)
+                    if (d == AdCloser.RELAUNCH || d == AdCloser.RELAUNCH_HARD) {
+                        // v2.6：舊版在商店退不回來時直接停止 bot（要使用者手動處理）；現在把遊戲叫回來
+                        if (relaunchAllowed()) relaunchGame(d == AdCloser.RELAUNCH_HARD, ads.lastNote, gen)
+                        else Logger.log("（設定為不自動重開遊戲：${ads.lastNote}）")
+                        continue
+                    }
+                    setBtn("■ 廣告")
+                    Thread.sleep(d.coerceIn(100L, 3000L))
                     continue
                 } else if (ads.inEpisode()) {
                     ads.endEpisode("game in front: ${ads.fgCls.substringAfterLast('.')}")
@@ -474,20 +744,37 @@ class BotService : AccessibilityService() {
             }
             // 前景不是遊戲（例如你切到別的 App）：什麼都不點
             if (ads.gamePkg.isNotEmpty() && ads.fgPkg.isNotEmpty() && ads.fgPkg != ads.gamePkg) {
-                if (tNow - lastFgWarn > 10_000) { lastFgWarn = tNow; Logger.log("前景是 ${ads.fgPkg}，不是遊戲 → 等待") }
+                if (notGameSince == 0L) notGameSince = tNow
+                nonLevelSince = 0L
+                val away = tNow - notGameSince
+                // v2.6：停在桌面、商店、瀏覽器（廣告跳過去、遊戲自己當掉）20 秒以上 → 把遊戲叫回來；
+                // 前景是別的 App（使用者在用）就照舊等待，不打擾
+                if (AdCloser.isHomeOrStore(ads.fgPkg, homePkg) && away > 20_000 && tNow - lastLaunchAt > 45_000 && relaunchAllowed()) {
+                    relaunchGame(false, "前景是 ${ads.fgPkg} 已經 ${away / 1000} 秒", gen)
+                    notGameSince = 0L; prevSig = null
+                    continue
+                }
+                if (tNow - lastFgWarn > 10_000) { lastFgWarn = tNow; Logger.log("前景是 ${ads.fgPkg}，不是遊戲 → 等待（${away / 1000} 秒）") }
                 pauseRecordingFrom(System.nanoTime() - 300_000_000L)
                 setBtn("■ 等待")
                 prevSig = null
                 Thread.sleep(700)
                 continue
             }
+            notGameSince = 0L
 
+            beat("截圖")
             val s = shoot()
             if (s == null) {
-                if (++failShots >= 5) { stop("連續截圖失敗"); break }
+                // v2.6：截圖連續失敗不再停止 bot（舊版 5 次就停）：等 2 秒再試，30 次（約 1 分鐘）才停
+                failShots++
+                if (failShots % 5 == 0) Logger.log("截圖連續失敗 $failShots 次")
+                if (failShots >= 30) { stop("連續 30 次截圖失敗"); break }
+                if (failShots >= 5) Thread.sleep(2000)
                 continue
             }
             failShots = 0
+            ads.setScreen((s.img.w * s.k).toInt(), (s.img.h * s.k).toInt())
 
             // 等動畫結束（v2.1 加快但更嚴格）：
             //  - 點擊後先確認畫面「真的變了」（被點的牌飛走），最多等 1.5 秒；避免在動畫開始前就判讀而誤判「沒反應」。
@@ -559,11 +846,13 @@ class BotService : AccessibilityService() {
                 continue
             }
 
+            beat("分析")
             val t0 = System.currentTimeMillis()
             val a = Vision.analyze(s.img)
             val tAnalyze = System.currentTimeMillis() - t0
             consecutiveErrors = 0
             val trayN = a.tray.size
+            emptyStreak = if (a.tiles.isEmpty()) emptyStreak + 1 else 0
 
             // 失敗彈窗的四張縮小示意牌曾被當成盤面，造成 bot 點到彈窗內部並把
             // 示意牌加進黑名單。正常盤面不會有這個 unit，因此先於任何盤面邏輯處理。
@@ -654,8 +943,12 @@ class BotService : AccessibilityService() {
             if (trayN == 0) badgeTray.clear()
 
             // 不在關卡畫面（過關、輸了、廣告、選單）：不亂點，每 2 秒存一張圖
-            if (a.tiles.isEmpty() && trayN == 0) {
+            // v2.6：盤面沒有牌、托盤卻「有牌」連續 3 次 → 也當成非關卡畫面。淺色畫面（白色彈窗、廣告結束畫面）會被讀出
+            // 假的托盤格（JVM 掃描：全白畫面讀到 4 格），舊版會走到規劃、判「沒有可點的牌」兩次後執行 restart()，
+            // 在不認得的畫面上盲點 (668,110) 和 (565,1307)。過關時最後一對飛進托盤的那 1～2 張畫面照舊走規劃。
+            if (a.tiles.isEmpty() && (trayN == 0 || emptyStreak >= 3)) {
                 pauseRecordingFrom(lastGameNs)
+                if (nonLevelSince == 0L) { nonLevelSince = System.currentTimeMillis(); nonLevelBacks = 0 }
                 if (idle == 0 && lastLevelTiles <= 4) {
                     Logger.log("=== 過關？（離開關卡前只剩 $lastLevelTiles 張牌）")
                     finishRecording(true, "win")
@@ -680,6 +973,26 @@ class BotService : AccessibilityService() {
                     Thread.sleep(1500)
                     continue
                 }
+                // v2.6：非關卡畫面卡住（不認得的彈窗、黑屏、按了 8 次仍進不去）：舊版會一直等下去。
+                // 90 秒沒有進展 → 按一次返回鍵（最多 2 次、間隔 90 秒）；之後仍卡住 → 重新開啟遊戲（30 分鐘最多 6 次）。
+                val stuckFor = now - maxOf(nonLevelSince, lastPrimaryTap, nonLevelActAt)
+                if (stuckFor > 90_000) {
+                    step++
+                    val fname = Logger.saveFrame(step, s.img)
+                    nonLevelActAt = now
+                    if (nonLevelBacks < 2) {
+                        nonLevelBacks++
+                        Logger.log("#$step 非關卡畫面 ${stuckFor / 1000} 秒沒有進展 → 按返回鍵（第 $nonLevelBacks 次）截圖=$fname")
+                        performGlobalAction(GLOBAL_ACTION_BACK)
+                    } else if (relaunchAllowed()) {
+                        nonLevelBacks = 0
+                        Logger.log("#$step 非關卡畫面 ${stuckFor / 1000} 秒沒有進展、返回鍵也沒用 → 重新開啟遊戲 截圖=$fname")
+                        relaunchGame(true, "非關卡畫面卡住", gen)
+                    } else Logger.log("#$step 非關卡畫面 ${stuckFor / 1000} 秒沒有進展（設定為不自動重開遊戲）截圖=$fname")
+                    prevSig = null
+                    idle++
+                    continue
+                }
                 if (idle % 4 == 0) {
                     step++
                     val fname = Logger.saveFrame(step, s.img)
@@ -689,6 +1002,7 @@ class BotService : AccessibilityService() {
                 setBtn("■ 等待")
                 continue
             }
+            nonLevelSince = 0L; nonLevelBacks = 0
             if (idle > 0) {
                 idle = 0; setBtn("■")
                 val wasWin = lastLevelTiles <= 4
@@ -738,6 +1052,7 @@ class BotService : AccessibilityService() {
             }
 
             step++
+            beat("規劃")
             val t2 = System.currentTimeMillis()
             val plan = try {
                 Planner.planWithMemory(rf, black, trayModel, rechecks, if (useMemory) memory.view(a) else null, step.toLong(), guide = guide)
@@ -803,7 +1118,8 @@ class BotService : AccessibilityService() {
                         continue
                     }
                 }
-                if (deadStreak >= need || stuckTooLong) {
+                // v2.6：盤面一張牌都沒有時絕不執行 restart()（固定座標的盲點；見上面 emptyStreak 的說明）
+                if ((deadStreak >= need || stuckTooLong) && plan.status != Status.NO_TILES && a.tiles.isNotEmpty()) {
                     if (plan.status == Status.NO_SAFE_MOVE && deadStreak >= need) {
                         val conf = ExperiencePolicy.deadConfident(plan, rf, deadStreak, memOn)
                         val credit = experience.confirmDead(stateKey, conf)

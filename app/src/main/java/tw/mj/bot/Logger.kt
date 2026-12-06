@@ -18,6 +18,8 @@ import java.util.zip.ZipOutputStream
 object Logger {
     private var dir: File? = null
     private const val KEEP_FRAMES = 120
+    /** v2.6：廣告截圖（x_*.jpg）最多保留幾張（舊版沒有上限，長時間執行會一直累積） */
+    private const val KEEP_X = 150
     /** v2.0：log.txt 超過這個大小就輪替成 log.1.txt（長時間執行時不會無限長大；匯出兩份都會帶上） */
     private const val MAX_LOG = 6L * 1024 * 1024
 
@@ -28,15 +30,35 @@ object Logger {
         Trace.sink = { log(it) }
     }
 
+    /**
+     * v2.6：寫檔失敗（儲存空間滿、資料夾被刪）不再丟出例外。這個方法會在主執行緒（無障礙事件）、擷取執行緒、
+     * 錄影執行緒被呼叫，那些執行緒上沒接住的例外會讓整個程序結束。
+     */
     @Synchronized
     fun log(s: String) {
         val d = dir ?: return
-        val t = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())
-        val f = File(d, "log.txt")
-        if (f.length() > MAX_LOG) {
-            val old = File(d, "log.1.txt"); old.delete(); f.renameTo(old)
-        }
-        File(d, "log.txt").appendText("$t $s\n")
+        try {
+            val t = SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())
+            val f = File(d, "log.txt")
+            if (f.length() > MAX_LOG) {
+                val old = File(d, "log.1.txt"); old.delete(); f.renameTo(old)
+            }
+            File(d, "log.txt").appendText("$t $s\n")
+        } catch (_: Throwable) {}
+    }
+
+    /**
+     * v2.6：程式崩潰時用（[Diag]）：不拿 Logger 的鎖直接附加，避免崩潰的執行緒和拿著鎖的執行緒互等、程序卡住不結束。
+     * 另外存一份 crash_時間.txt（log 輪替後也找得到）。
+     */
+    fun logDirect(s: String) {
+        val d = dir ?: return
+        try {
+            val now = Date()
+            File(d, "log.txt").appendText(SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(now) + " " + s + "\n")
+            File(d, "crash_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(now) + ".txt").writeText(s)
+            d.listFiles()?.filter { it.name.startsWith("crash_") }?.sortedBy { it.name }?.dropLast(10)?.forEach { it.delete() }
+        } catch (_: Throwable) {}
     }
 
     private fun toBitmap(img: Img): Bitmap = Bitmap.createBitmap(img.px, img.w, img.h, Bitmap.Config.ARGB_8888)
@@ -48,31 +70,51 @@ object Logger {
      * 每一步的分析畫面（寬 720）。log 的 `截圖=frames/NNNNNN.jpg` 對應它，可用來重播測試。
      * 回傳相對路徑（寫進 log）。保留最新的 [KEEP_FRAMES] 張（依修改時間，不依檔名）。
      */
-    @Synchronized
+    /** v2.6：只在取檔名、刪舊檔時拿鎖；壓縮 JPEG（約 50～150 ms）在鎖外做，主執行緒寫 log 不會被擋住。 */
     fun saveFrame(@Suppress("UNUSED_PARAMETER") step: Int, img: Img): String {
         val d = dir ?: return "-"
         val fd = File(d, "frames")
-        if (frameSeq < 0) frameSeq = (fd.listFiles()?.mapNotNull { it.name.removeSuffix(".jpg").toIntOrNull() }?.maxOrNull() ?: 0) + 1
-        val name = "%06d.jpg".format(frameSeq++)
-        val b = toBitmap(img)
+        val name = synchronized(this) {
+            if (frameSeq < 0) frameSeq = (fd.listFiles()?.mapNotNull { it.name.removeSuffix(".jpg").toIntOrNull() }?.maxOrNull() ?: 0) + 1
+            "%06d.jpg".format(frameSeq++)
+        }
+        // v2.6：存圖失敗（空間不足等）只記一筆，不讓這一步失敗（舊版會算成「本輪例外」，連續 5 次就停止 bot）
         try {
-            File(fd, name).outputStream().use { b.compress(Bitmap.CompressFormat.JPEG, 60, it) }
-        } finally { b.recycle() }
-        val all = fd.listFiles()?.filter { !it.name.startsWith("x_") }?.sortedWith(compareBy<File>({ it.lastModified() }, { it.name })) ?: return "frames/$name"
-        if (all.size > KEEP_FRAMES) all.take(all.size - KEEP_FRAMES).forEach { it.delete() }
+            fd.mkdirs()
+            val b = toBitmap(img)
+            try {
+                File(fd, name).outputStream().use { b.compress(Bitmap.CompressFormat.JPEG, 60, it) }
+            } finally { b.recycle() }
+            synchronized(this) {
+                val all = fd.listFiles()?.filter { !it.name.startsWith("x_") }?.sortedWith(compareBy<File>({ it.lastModified() }, { it.name }))
+                if (all != null && all.size > KEEP_FRAMES) all.take(all.size - KEEP_FRAMES).forEach { it.delete() }
+            }
+        } catch (e: Throwable) {
+            log("存截圖失敗：$e")
+            return "-"
+        }
         return "frames/$name"
     }
 
-    /** 廣告等特殊畫面（半解析度，檔名 x_時間_標籤.jpg，不會被一般截圖的保留上限刪掉，每段廣告最多 6 張） */
-    @Synchronized
+    /** 廣告等特殊畫面（半解析度，檔名 x_時間_標籤.jpg，不會被一般截圖的保留上限刪掉；v2.6：x_ 檔最多保留 [KEEP_X] 張） */
     fun saveImg(img: Img, tag: String) {
         val d = dir ?: return
-        val b = toBitmap(img)
-        val s = Bitmap.createScaledBitmap(b, img.w / 2, img.h / 2, true)
-        val t = SimpleDateFormat("HHmmss_SSS", Locale.US).format(Date())
-        File(d, "frames/x_${t}_$tag.jpg").outputStream().use { s.compress(Bitmap.CompressFormat.JPEG, 70, it) }
-        if (s !== b) s.recycle()
-        b.recycle()
+        try {
+            val fd = File(d, "frames").apply { mkdirs() }
+            val b = toBitmap(img)
+            val s = Bitmap.createScaledBitmap(b, img.w / 2, img.h / 2, true)
+            val t = SimpleDateFormat("HHmmss_SSS", Locale.US).format(Date())
+            try {
+                File(fd, "x_${t}_$tag.jpg").outputStream().use { s.compress(Bitmap.CompressFormat.JPEG, 70, it) }
+            } finally {
+                if (s !== b) s.recycle()
+                b.recycle()
+            }
+            synchronized(this) {
+                val xs = fd.listFiles()?.filter { it.name.startsWith("x_") }?.sortedBy { it.name }
+                if (xs != null && xs.size > KEEP_X) xs.take(xs.size - KEEP_X).forEach { it.delete() }
+            }
+        } catch (e: Throwable) { log("存廣告截圖失敗：$e") }
     }
 
     @Synchronized
@@ -108,21 +150,28 @@ object Logger {
         return b
     }
 
-    /** 打包成 zip 存到「下載」資料夾，回傳 (檔名, uri)。 */
-    @Synchronized
+    /**
+     * 打包成 zip 存到「下載」資料夾，回傳 (檔名, uri)。
+     * v2.6：不再整段拿著 Logger 的鎖（壓縮上百張圖要好幾秒，期間 bot 和主執行緒寫 log 都會卡住）；
+     * 由 App 在背景執行緒呼叫。device.txt 加上實際螢幕尺寸（含系統列）。
+     */
     fun export(c: Context): Pair<String, Uri?> {
         val d = dir ?: return "尚未初始化" to null
-        libSheet()?.let { b ->
-            File(d, "library.png").outputStream().use { b.compress(Bitmap.CompressFormat.PNG, 100, it) }
-            b.recycle()
-        }
+        try {
+            libSheet()?.let { b ->
+                try { File(d, "library.png").outputStream().use { b.compress(Bitmap.CompressFormat.PNG, 100, it) } } finally { b.recycle() }
+            }
+        } catch (e: Throwable) { log("圖庫縮圖表失敗：$e") }
         val dm = c.resources.displayMetrics
+        val real = Screen.real(c)
         File(d, "device.txt").writeText(
             "model=${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}\n" +
             "android=${android.os.Build.VERSION.RELEASE} (SDK ${android.os.Build.VERSION.SDK_INT})\n" +
             "screen=${dm.widthPixels}x${dm.heightPixels} density=${dm.density}\n" +
+            "real=${real.first}x${real.second}\n" +
             "app=${BuildInfo.VERSION}\n" +
-            "bank=${TileBank.bankClasses} online=${TileBank.onlineClasses}\n")
+            "bank=${TileBank.bankClasses} online=${TileBank.onlineClasses}\n" +
+            "lastExit=${Diag.lastExitSummary(c)}\n")
         val name = "mahjongbot_log_" + SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date()) + ".zip"
         val cv = ContentValues().apply {
             put(MediaStore.Downloads.DISPLAY_NAME, name)
@@ -132,9 +181,13 @@ object Logger {
         c.contentResolver.openOutputStream(uri)?.use { os ->
             ZipOutputStream(os).use { z ->
                 d.walkTopDown().filter { it.isFile }.forEach { f ->
-                    z.putNextEntry(ZipEntry(f.relativeTo(d).path))
-                    f.inputStream().use { it.copyTo(z) }
-                    z.closeEntry()
+                    // 打包中 bot 仍可能刪掉舊截圖：讀不到的檔案略過
+                    try {
+                        val bytes = f.readBytes()
+                        z.putNextEntry(ZipEntry(f.relativeTo(d).path))
+                        z.write(bytes)
+                        z.closeEntry()
+                    } catch (_: java.io.IOException) {}
                 }
             }
         }

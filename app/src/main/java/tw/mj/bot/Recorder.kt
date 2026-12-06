@@ -44,6 +44,13 @@ class Recorder(private val ctx: Context, srcW: Int, srcH: Int) {
     private var muxStarted = false
     private val drain: Thread
     @Volatile private var ending = false
+    /** v2.6：drain 執行緒已結束 */
+    @Volatile private var drainDone = false
+    /** v2.6：同一個錄影只結束一次（擷取停止、bot 停止可能同時呼叫） */
+    private val finished = java.util.concurrent.atomic.AtomicBoolean(false)
+    /** v1.90: [start, end) µs windows whose samples are thrown away (a pause recognised a moment too late)
+     *  （v2.6：移到 init 之前宣告：drain 執行緒在建構子裡就啟動了） */
+    private val drops = ArrayList<LongArray>()
 
     // pause bookkeeping (System.nanoTime)
     @Volatile var active = false; private set
@@ -101,8 +108,6 @@ class Recorder(private val ctx: Context, srcW: Int, srcH: Int) {
         active = on
     }
 
-    /** v1.90: [start, end) µs windows whose samples are thrown away (a pause recognised a moment too late) */
-    private val drops = ArrayList<LongArray>()
     /**
      * v1.90 (user 12/01: pauses / Claw peeks must be cut): the pause menu was recognised only after it started to fade in.
      * Stop recording as if it had stopped at [ns] (System.nanoTime): the frames from then on are dropped and the time
@@ -143,26 +148,43 @@ class Recorder(private val ctx: Context, srcW: Int, srcH: Int) {
         return sh / 1000
     }
 
+    /**
+     * v2.6：整個迴圈包在 try/catch 裡。這是獨立的執行緒（rec-drain）：舊版 muxer.addTrack／start、getOutputBuffer、
+     * releaseOutputBuffer 丟出的例外沒有人接住，會讓整個 App 程序結束；finish() 等 5 秒後就釋放編碼器，
+     * 若這裡還在用它，就會丟出 IllegalStateException。
+     */
     private fun drainLoop() {
+        try { drainInner() } catch (t: Throwable) { BotLog.add("recorder: drain stopped: $t") }
+        finally { drainDone = true }
+    }
+
+    private fun drainInner() {
         val info = MediaCodec.BufferInfo()
         while (true) {
             val idx = try { codec.dequeueOutputBuffer(info, 100_000) } catch (e: Throwable) { break }
             when {
-                idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> { track = muxer.addTrack(codec.outputFormat); muxer.start(); muxStarted = true }
-                idx >= 0 -> {
-                    val buf = codec.getOutputBuffer(idx)
-                    if (buf != null && info.size > 0 && muxStarted && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
-                        buf.position(info.offset); buf.limit(info.offset + info.size)
-                        val data = ByteArray(info.size); buf.get(data)
-                        val newest = info.presentationTimeUs
-                        val drop = dropped(newest)
-                        synchronized(pending) {
-                            if (!drop) pending.addLast(Sample(data, info.flags, newest))
-                            // write what is old enough that no cut can reach it any more
-                            while (pending.isNotEmpty() && pending.first().origUs < newest - HOLD_US) write(pending.removeFirst())
-                        }
+                idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                    if (!muxStarted) {
+                        try { track = muxer.addTrack(codec.outputFormat); muxer.start(); muxStarted = true }
+                        catch (e: Throwable) { BotLog.add("recorder: muxer start failed: $e"); break }
                     }
-                    codec.releaseOutputBuffer(idx, false)
+                }
+                idx >= 0 -> {
+                    try {
+                        val buf = codec.getOutputBuffer(idx)
+                        if (buf != null && info.size > 0 && muxStarted && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                            buf.position(info.offset); buf.limit(info.offset + info.size)
+                            val data = ByteArray(info.size); buf.get(data)
+                            val newest = info.presentationTimeUs
+                            val drop = dropped(newest)
+                            synchronized(pending) {
+                                if (!drop) pending.addLast(Sample(data, info.flags, newest))
+                                // write what is old enough that no cut can reach it any more
+                                while (pending.isNotEmpty() && pending.first().origUs < newest - HOLD_US) write(pending.removeFirst())
+                            }
+                        }
+                        codec.releaseOutputBuffer(idx, false)
+                    } catch (e: IllegalStateException) { break }      // 編碼器已被停止／釋放
                     if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) break
                 }
                 idx == MediaCodec.INFO_TRY_AGAIN_LATER && ending -> {}
@@ -190,11 +212,15 @@ class Recorder(private val ctx: Context, srcW: Int, srcH: Int) {
      * v1.61: [save] = false throws the attempt away (a lost attempt); [tag] goes into the name (e.g. "L22_win").
      */
     fun finish(save: Boolean = true, tag: String? = null, endNs: Long = 0L): String? {
+        if (!finished.compareAndSet(false, true)) return null
         if (endNs > 0) cutUs = endNs / 1000 + 100_000L      // keep 0.1 s after the last in-level frame
         ending = true
         try { codec.signalEndOfInputStream() } catch (_: Throwable) {}
-        drain.join(5000)
+        try { drain.join(5000) } catch (_: InterruptedException) {}
+        if (!drainDone) BotLog.add("recorder: encoder did not finish within 5 s – stopping it anyway")
         try { codec.stop() } catch (_: Throwable) {}
+        // v2.6：先等 drain 執行緒真的結束，再停 muxer（舊版可能在它還在寫入時就 stop/release）
+        try { drain.join(1500) } catch (_: InterruptedException) {}
         try { codec.release() } catch (_: Throwable) {}
         try { surface.release() } catch (_: Throwable) {}
         try { if (muxStarted) muxer.stop() } catch (_: Throwable) {}

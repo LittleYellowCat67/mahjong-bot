@@ -3,7 +3,9 @@ package tw.mj.bot
 import android.accessibilityservice.AccessibilityService
 import android.content.ComponentName
 import android.graphics.Rect
+import android.os.Build
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 
 /**
  * v1.63: closes ads by itself. Rules agreed with the user (11/30):
@@ -16,6 +18,18 @@ import android.view.accessibility.AccessibilityNodeInfo
  *
  * Ideas taken from GKD (gkd-kit/gkd): read the accessibility node tree (text / content-desc / view id) and
  * click the matching node; anything the tree can't see (WebView / video ads) is found from pixels (AdX).
+ *
+ * v2.6（MahjongBot，12/05 兩份 log）：
+ *  - 一律用「手勢點擊」按廣告的控制項。舊版先用 ACTION_CLICK，回傳 true 就當作按到了；但 AppLovin／Unity／Moloco 的
+ *    按鈕都畫在 WebView 裡，ACTION_CLICK 回傳 true 卻什麼都沒發生（22:54 Moloco「Skip」按 5 次無效、手勢點 X 立刻關掉；
+ *    23:23 Unity「Close」3 次無效、手勢點 (50,82) 立刻關掉；AppLovin「Google Play」每次都無效 → 卡 90～112 秒）。
+ *  - AppLovin 的「▶| Google Play」節點只有 10 px 高（[64,97][156,107]），真正的按鈕是它左邊的「▶|」圖示：
+ *    先點圖示、再點文字中心，輪流試；同一個位置隔 2.5 秒可以再試（舊版每個位置只試 2 次，按鈕隱藏後再出現就不理了）。
+ *  - 「▶|」沒有節點時從像素找（[AdX.findSkip]），一進廣告就開始找（舊版只找 X，要等 4 秒）。
+ *  - 尺寸門檻一律用實際螢幕大小（[setScreen]）；舊版用 displayMetrics（vivo V2446 少了系統列：1457 而不是 1600）。
+ *    角落按鈕的像素範圍依寬度換算（JellyBot 是 1080 寬的手機，720 寬時 50 px 的下限會漏掉 44 px 的圖示）。
+ *  - 讀節點時跳過系統介面（使用者拉下通知欄時，舊版把通知欄當成廣告來讀）。
+ *  - 商店一直退不回遊戲、廣告 100 秒以上都關不掉時，要求 bot 重新開啟遊戲（[RELAUNCH]、[RELAUNCH_HARD]），不再自己停止。
  */
 class AdCloser(private val svc: AccessibilityService) {
     // ---- foreground activity tracking (fed by TYPE_WINDOW_STATE_CHANGED)
@@ -25,13 +39,11 @@ class AdCloser(private val svc: AccessibilityService) {
     @Volatile var fgSince = 0L; private set
 
     private val prefs get() = svc.getSharedPreferences("cfg", 0)
-    var gamePkg: String = prefs.getString("gamePkg", "") ?: ""; private set
-    var gameCls: String = prefs.getString("gameCls", "") ?: ""; private set
+    @Volatile var gamePkg: String = prefs.getString("gamePkg", "") ?: ""; private set
+    @Volatile var gameCls: String = prefs.getString("gameCls", "") ?: ""; private set
 
     companion object {
-        val STORES = setOf("com.android.vending", "com.sec.android.app.samsungapps", "com.android.chrome", "com.chrome.beta",
-            "com.sec.android.app.sbrowser", "org.mozilla.firefox", "com.microsoft.emmx", "com.opera.browser", "com.brave.browser",
-            "com.google.android.googlequicksearchbox", "com.huawei.appmarket", "com.xiaomi.market")
+        val STORES get() = AdRules.STORES
         /** activities of the usual ad SDKs (AppLovin MAX, AdMob, Unity, ironSource, Vungle/Liftoff, Mintegral, Pangle, Meta, …) */
         val AD_CLASS = Regex("(?i)(applovin|com\\.google\\.android\\.gms\\.ads|unity3d\\.(services|ads)|ironsource|vungle|liftoff|mbridge|mintegral|" +
             "bytedance|pangle|openadsdk|facebook\\.ads|audiencenetwork|inmobi|chartboost|fyber|inneractive|digitalturbine|adcolony|" +
@@ -44,15 +56,29 @@ class AdCloser(private val svc: AccessibilityService) {
         /** v1.65: skip-to-end glyphs (Unity playable: a top-right pill "開啟商店 ▶|" — the user tapped it by hand in
          *  log 115221; it leads to the store, which we leave with BACK) */
         private val SKIP_GLYPH = Regex("(⏭|▶\\s*\\||►\\s*\\||⯈\\s*\\||»|>>|›\\s*\\|)")
+        private val SKIP_WORD = Regex("(?i)\\bskip\\b|跳過|跳过")
         private val RESUME_TXT = Regex("(?i)(resume( video)?|continue watching|keep watching|繼續觀看|继续观看|繼續播放)")
         /** v2.21: what must never be tapped even as a last resort (store pages are fine, downloads are not) */
         private val INSTALL = Regex("(?i)(install|download|get it|buy|purchase|subscribe|安裝|安装|下載|下载|購買|购买|立即|注册|註冊|\\$|price)")
         private val STORE_LBL = Regex("(?i)(google ?play|app ?store|play ?store|開啟商店|开启商店|商店)")
         private val BAD = Regex("(?i)(install|download|get it|buy|purchase|\\bopen\\b|learn more|visit|shop|play now|subscribe|安裝|安装|下載|下载|購買|购买|立即|前往|\\$|NT\\$|price|免費下載|google ?play|app ?store|play ?store|商店|应用商店)")
+        private const val SYSTEMUI = "com.android.systemui"
+        /** v2.6：移出迴圈（舊版每個節點都重新編譯一次，每 0.8 秒最多 300 個節點） */
+        private val AD_ID = Regex("close|skip|call.?to.?action|cta|ad_?choice|privacy")
+        private val AD_LABEL = Regex("(?i)^(close( ad| button)?|skip( ad)?|關閉|跳過)$")
+
+        /** [step] 的回傳值：請 bot 把遊戲叫回前景（啟動 Intent） */
+        const val RELAUNCH = -2L
+        /** [step] 的回傳值：請 bot 先結束遊戲的畫面再重開（關掉卡住的廣告畫面） */
+        const val RELAUNCH_HARD = -3L
+
+        fun isHome(pkg: String, homePkg: String = "") = AdRules.isHome(pkg, homePkg)
+        fun isHomeOrStore(pkg: String, homePkg: String = "") = AdRules.isHomeOrStore(pkg, homePkg)
+        fun tapPointFor(l: Int, t: Int, r: Int, b: Int, attempt: Int, screenW: Int) = AdRules.tapPointFor(l, t, r, b, attempt, screenW)
     }
 
     fun onWindow(pkg: String, cls: String, now: Long) {
-        if (pkg == svc.packageName || pkg == "com.android.systemui") return
+        if (pkg == svc.packageName || pkg == SYSTEMUI) return
         // only real activities move the "foreground" (toasts, dialogs and keyboards fire the same event)
         val isAct = try { svc.packageManager.getActivityInfo(ComponentName(pkg, cls), 0); true } catch (_: Throwable) { cls.endsWith("Activity") }
         if (!isAct) return
@@ -62,13 +88,22 @@ class AdCloser(private val svc: AccessibilityService) {
 
     /** called on a frame the analyzer recognised as the level: this is the game's own activity */
     fun markGame() {
-        if (fgPkg.isEmpty() || STORES.contains(fgPkg) || AD_CLASS.containsMatchIn(fgCls)) return
+        if (fgPkg.isEmpty() || STORES.contains(fgPkg) || AD_CLASS.containsMatchIn(fgCls) || isHome(fgPkg)) return
         if (fgPkg != gamePkg || fgCls != gameCls) {
             gamePkg = fgPkg; gameCls = fgCls
             prefs.edit().putString("gamePkg", gamePkg).putString("gameCls", gameCls).apply()
             BotLog.add("game activity learnt: $gamePkg / $gameCls")
         }
     }
+
+    // ---- v2.6：實際螢幕尺寸（截圖、節點座標都是這個）
+    @Volatile private var realW = 0
+    @Volatile private var realH = 0
+    fun setScreen(w: Int, h: Int) { if (w > 0 && h > 0) { realW = w; realH = h } }
+    private fun screenW() = if (realW > 0) realW else svc.resources.displayMetrics.widthPixels
+    private fun screenH() = if (realH > 0) realH else svc.resources.displayMetrics.heightPixels
+    /** 以寬 1080 設計的像素門檻換算到目前的螢幕 */
+    private fun px1080(v: Int) = (v * screenW() / 1080f).toInt()
 
     enum class Ctx { NONE, AD, STORE }
     private var textCheckAt = 0L; private var textOver = false; private var textLogAt = 0L
@@ -93,16 +128,48 @@ class AdCloser(private val svc: AccessibilityService) {
     var lastAdSeen = 0L; private set
     var rewarded = false
     private var lastAction = 0L
+    private var lastWasTap = false
     private var lastBack = 0L
+    private var backs = 0
     private var storeBacks = 0
     private var lastStoreBack = 0L
+    private var relaunches = 0
+    /** v2.6：重新開啟遊戲後的緩衝期（遊戲的啟動畫面也是「遊戲套件裡的別的畫面」，這段時間不按返回、不再要求重開） */
+    private var graceUntil = 0L
+    fun grace(until: Long) { graceUntil = until }
     private val badSpots = ArrayList<Pair<Int, Int>>()
     /** v1.73: spots whose tap opened the store (kept 10 min, across episodes): never tap them again */
     private val storeSpots = ArrayList<Triple<Int, Int, Long>>()
     private var lastTapX = -1; private var lastTapY = -1; private var lastTapAt = 0L; private var lastTapAge = 0L
     private var lastTapStoreSkip = false
-    private fun noteTap(x: Int, y: Int, now: Long) { lastTapStoreSkip = false; lastTapX = x; lastTapY = y; lastTapAt = now; lastTapAge = now - episodeStart }
-    private val spotTries = HashMap<String, Int>()
+    private var lastTapKey = ""
+    private fun noteTap(x: Int, y: Int, now: Long, storeSkip: Boolean, k: String) {
+        lastTapStoreSkip = storeSkip; lastTapX = x; lastTapY = y; lastTapAt = now; lastTapAge = now - episodeStart
+        lastTapKey = k; lastWasTap = true; actions++
+    }
+
+    /**
+     * v2.6：每個位置的嘗試次數、上次時間、開過幾次商店。舊版只有次數：按鈕隱藏後再出現，用完次數就再也不點。
+     * 現在是「20 秒內最多 N 次、每次隔 2.5 秒」：停了 20 秒沒試，次數歸零（跳過鈕常常要倒數完才有效）；
+     * 同一個位置點了兩次都跳到商店 → 這段廣告不再點它（那是商店連結，不是跳過）。
+     */
+    private class Spot(var tries: Int = 0, var last: Long = 0L, var storeOpens: Int = 0)
+    private val spots = HashMap<String, Spot>()
+    private fun key(kind: Char, x: Int, y: Int) = "$kind${x / 30},${y / 30}"
+    private fun ready(k: String, now: Long, max: Int, gap: Long = 2500): Boolean {
+        val s = spots[k] ?: return true
+        if (s.storeOpens >= 2) return false
+        if (s.tries < 99 && now - s.last > 20_000) s.tries = 0
+        return s.tries < max && now - s.last >= gap
+    }
+    private fun bump(k: String, now: Long): Int { val s = spots.getOrPut(k) { Spot() }; s.tries++; s.last = now; return s.tries }
+    /** 這個位置在 20 秒內已試滿 [max] 次（或被禁止） */
+    private fun exhausted(k: String, now: Long, max: Int): Boolean {
+        val s = spots[k] ?: return false
+        return s.tries >= 99 || s.storeOpens >= 2 || (now - s.last <= 20_000 && s.tries >= max)
+    }
+    private fun ban(k: String, now: Long) { spots[k] = Spot(99, now) }
+
     private var dumps = 0
     private var lastTreeSig = 0
     private var frames = 0
@@ -113,150 +180,214 @@ class AdCloser(private val svc: AccessibilityService) {
     fun endEpisode(why: String) {
         if (episodeStart == 0L) return
         BotLog.add("AD episode over after ${(System.currentTimeMillis() - episodeStart) / 1000}s ($why), $actions actions")
-        episodeStart = 0; rewarded = false; badSpots.clear(); spotTries.clear(); dumps = 0; lastTreeSig = 0; frames = 0; actions = 0; storeBacks = 0
+        episodeStart = 0; rewarded = false; badSpots.clear(); spots.clear(); dumps = 0; lastTreeSig = 0; frames = 0; actions = 0
+        storeBacks = 0; backs = 0; relaunches = 0; lastWasTap = false
     }
 
     /**
-     * One step inside an ad / store. Returns the delay until the next step, or a negative number when the bot
-     * should hand over to the user (status text already set by the caller from [lastNote]).
+     * One step inside an ad / store. Returns the delay until the next step, or [RELAUNCH] / [RELAUNCH_HARD]
+     * when the bot should bring the game back (status text already set from [lastNote]).
      */
     var lastNote = ""; private set
 
+    /** 存廣告截圖的時間點（秒）：前面密、後面疏，長時間卡住時也看得到後來的畫面 */
+    private val FRAME_AT = longArrayOf(0, 3, 8, 15, 30, 60, 100, 150, 240)
+
     fun step(ctx: Ctx, img: Img?, now: Long, tap: (Int, Int) -> Boolean): Long {
         lastAdSeen = now
+        if (img != null) setScreen(img.w, img.h)
         if (episodeStart == 0L) {
-            episodeStart = now; lastAction = 0; lastBack = 0
+            episodeStart = now; lastAction = 0; lastBack = 0; lastWasTap = false
             BotLog.add("=== AD episode start (${if (rewarded) "rewarded – Play On" else "interstitial"}): $fgPkg / $fgCls")
         }
         val age = now - episodeStart
-        if (ctx == Ctx.STORE) {
-            // the ad opened the store / a browser: never touch it, just go back
-            if (now - lastStoreBack < 1500) return 400
-            // v1.73/v1.75: our own tap opened the store. User 11/30: real skip buttons can open a page too, so a spot is
-            // only remembered when the tap came in the first 15 s of the ad (before any real skip/close shows up);
-            // later ones are not remembered (the install-banner check, ctaAt, still guards the corner X)
-            if (lastTapAt > 0 && now - lastTapAt < 3500) {
-                if (lastTapStoreSkip) BotLog.add("AD: the skip-to-store control opened the store (expected) -> BACK, still allowed next time")
-                else if (lastTapAge < 15_000) {
-                    storeSpots += Triple(lastTapX, lastTapY, now)
-                    BotLog.add("AD: the tap at ($lastTapX,$lastTapY) ${lastTapAge / 1000}s into the ad opened the store -> never tapping there again")
-                } else BotLog.add("AD: the tap at ($lastTapX,$lastTapY) ${lastTapAge / 1000}s into the ad opened the store (late: may be a real skip that opens a page) -> not remembered")
-                lastTapAt = 0
-            }
-            storeBacks++; lastStoreBack = now
-            if (storeBacks > 8) { lastNote = "廣告一直開啟商店，請手動回到遊戲"; return -1 }
-            BotLog.add("AD: store/browser in front ($fgPkg) -> BACK #$storeBacks (nothing tapped there)")
-            svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
-            lastNote = "廣告跳到商店 → 返回"
-            return 1500
-        }
+        if (ctx == Ctx.STORE) return storeStep(now)
         storeBacks = 0
-        if (now - lastAction < 1200) return 300
-        lastAction = now
+        // v2.6：會自動隱藏的跳過鈕要第一時間點：沒有動作時每 0.6 秒看一次（舊版 1.2 秒），點過之後等 1.3 秒看結果
+        if (now - lastAction < (if (lastWasTap) 1300L else 600L)) return 200
+        lastAction = now; lastWasTap = false
         val sb = StringBuilder()
+        // 使用者拉下通知欄／快速設定：不要動（舊版會把通知欄當成廣告的節點來讀）
+        if (systemUiOnTop()) {
+            lastNote = "通知欄開著：等它收起"
+            return 800
+        }
+        if (Build.VERSION.SDK_INT >= 33) try { svc.clearCache() } catch (_: Throwable) {}    // WebView 的節點變化很快：每次重新讀
         val root = rootOfApp()
         // v1.65: dump the tree whenever its labels change (log 115221: the skip pill appeared after 15 s, long after
         // the last dump at 2 s)
-        if (root != null && dumps < 10) {
+        if (root != null && dumps < 12) {
             val d = dump(root); val sig = d.lines().joinToString("|") { it.substringAfter(']').trim() }.hashCode()
             if (sig != lastTreeSig) { lastTreeSig = sig; dumps++; sb.append("AD tree (${(age / 1000)}s):\n").append(d) }
         }
-        if (img != null && frames < 6 && (frames == 0 || age > frames * 8000L)) { frames++; BotLog.saveFrame(svc, img, "ad", sb.toString()) }
+        val acted = act(root, img, age, now, tap, sb)
+        if (img != null && frames < FRAME_AT.size && age >= FRAME_AT[frames] * 1000) {
+            frames++; BotLog.saveFrame(svc, img, "ad", sb.toString())
+        } else if (sb.isNotEmpty()) BotLog.add(sb.toString())
+        if (acted != null) return acted
+        if (age > 150_000) { lastNote = "廣告 ${age / 1000}s 還關不掉（關掉後自動繼續）"; return 1500 }
+        lastNote = "廣告 ${age / 1000}s：等關閉鈕出現…"
+        return 600
+    }
 
+    /** 回傳下一步的延遲（有動作）或 null（這一步沒有動作） */
+    private fun act(root: AccessibilityNodeInfo?, img: Img?, age: Long, now: Long, tap: (Int, Int) -> Boolean, sb: StringBuilder): Long? {
+        storeSpots.removeAll { now - it.third > 600_000 }
         // 1) rewarded: a "close the video? you'll lose the reward" dialog -> keep watching
         if (rewarded && root != null) find(root) { lbl, _ -> RESUME_TXT.containsMatchIn(lbl) && !BAD.containsMatchIn(lbl) }?.let { (n, lbl) ->
-            if (click(n, tap, sb, "resume '$lbl'", root)) { BotLog.add(sb.toString()); lastNote = "廣告：繼續觀看（保住復活）"; return 1500 }
+            if (click(n, tap, sb, "resume '$lbl'", root, now, 'n', 3)) { lastNote = "廣告：繼續觀看（保住復活）"; return 1300 }
         }
+        val skipOk = !rewarded || age > 30_000
         // 2) a labelled close / skip control in the top or bottom strip
         if (root != null) {
-            val skipOk = !rewarded || age > 30_000
             val hit = find(root) { lbl, r ->
                 val parts = lbl.split('|'); val words = parts.filter { !it.startsWith("id=") }; val ids = parts.filter { it.startsWith("id=") }
                 // v1.79: skip spots already used up (else the topmost refused node hides a second, real close button)
-                (spotTries["n${r.centerX() / 30},${r.centerY() / 30}"] ?: 0) < 3 &&
+                ready(key('n', r.centerX(), r.centerY()), now, 4) &&
                 edge(r) && small(r) && words.none { BAD.containsMatchIn(it) } &&
                     (words.any { CLOSE_TXT.matches(it) } || ids.any { CLOSE_ID.containsMatchIn(it) } ||
                         (skipOk && words.any { SKIP_TXT.matches(it) || SKIP_GLYPH.containsMatchIn(it) }))
             }
-            if (hit != null && click(hit.first, tap, sb, "node '${hit.second}'", root)) { BotLog.add(sb.toString()); lastNote = "廣告：按關閉（${hit.second.take(20)}）"; actions++; return 1500 }
+            if (hit != null && click(hit.first, tap, sb, "node '${hit.second}'", root, now, 'n', 4)) { lastNote = "廣告：按關閉（${hit.second.take(20)}）"; return 1300 }
         }
         // 2a) v2.22 (user 16:01: the button hides again if it is not tapped at once; it does not always open the store,
-        // and even then nothing gets installed -> tap it right away). Was v2.21's last resort after 25 s + BACK.
-        // v2.21 (user 12/02, log 133403 + screenshot): Unity interstitials whose only skip control also opens the store:
-        // "Skip 開啟商店" ([791,135][1031,215]) and a "▶| Google Play" pill top-left (PayPal knife ad). BACK did nothing,
-        // so the bot waited forever. User: opening the store is fine as long as nothing is downloaded. Last resort, after
-        // BACK was tried: tap a small top-strip control labelled skip / store (never install / download / buy); if the
-        // store opens, the STORE branch above only presses BACK (late taps are not remembered as bad spots).
-        if (root != null && (!rewarded || age > 30_000)) {
+        // and even then nothing gets installed -> tap it right away). Unity "Skip 開啟商店", AppLovin "▶| Google Play".
+        // v2.6：手勢點擊；扁平的文字節點先點旁邊的「▶|」圖示；像素也找得到圖示時直接點圖示。
+        if (root != null && skipOk) {
             val hit = find(root) { lbl, r ->
                 val words = lbl.split('|').filter { !it.startsWith("id=") }
-                (spotTries["s${r.centerX() / 30},${r.centerY() / 30}"] ?: 0) < 2 &&
+                // 單純「Skip」字樣由第 2 步處理；第 2 步試滿了，這裡才接手（舊版的「最後手段」）。避免同一顆鈕被兩條路輪流點
+                val plainSkip = words.any { SKIP_TXT.matches(it) || CLOSE_TXT.matches(it) } && words.none { STORE_LBL.containsMatchIn(it) || SKIP_GLYPH.containsMatchIn(it) }
+                ready(key('s', r.centerX(), r.centerY()), now, 6) &&
+                    (!plainSkip || exhausted(key('n', r.centerX(), r.centerY()), now, 4)) &&
                     r.centerY() < screenH() * 0.18f && small(r) && words.none { INSTALL.containsMatchIn(it) } &&
-                    words.any { SKIP_GLYPH.containsMatchIn(it) || Regex("(?i)\\bskip\\b|跳過|跳过").containsMatchIn(it) || STORE_LBL.containsMatchIn(it) }
+                    words.any { SKIP_GLYPH.containsMatchIn(it) || SKIP_WORD.containsMatchIn(it) || STORE_LBL.containsMatchIn(it) }
             }
             if (hit != null) {
                 val r = Rect(); hit.first.getBoundsInScreen(r)
-                val key = "s${r.centerX() / 30},${r.centerY() / 30}"; spotTries[key] = (spotTries[key] ?: 0) + 1
-                val ok = hit.first.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                if (!ok) tap(r.centerX(), r.centerY())
-                noteTap(r.centerX(), r.centerY(), now); actions++; lastTapStoreSkip = true
-                sb.append("AD: skip-to-store control '${hit.second}' $r -> ${if (ok) "ACTION_CLICK" else "tap"} (store opens -> BACK only)\n")
-                BotLog.add(sb.toString()); lastNote = "廣告：按跳過（跳到商店會按返回）"
-                return 1500
+                val k = key('s', r.centerX(), r.centerY()); val n = bump(k, now)
+                // 像素找到的「▶|」在這個標籤旁邊（同一列、120 px 內）→ 點圖示本身
+                val glyph = img?.let { AdX.findSkip(it, avoid = storeSpotsXY()) }
+                    ?.takeIf { Math.abs(it.y - r.centerY()) < px1080(60) && it.x > r.left - px1080(180) && it.x < r.right + px1080(180) }
+                val (x, y) = glyph?.let { it.x to it.y } ?: tapPointFor(r.left, r.top, r.right, r.bottom, n, screenW())
+                val cta = ctaAt(root, x, y, listOf(hit.first))
+                if (cta != null) {
+                    ban(k, now)
+                    sb.append("AD: skip-to-store control '${hit.second}' $r: tap point ($x,$y) lies inside $cta -> not tapping\n")
+                    return null
+                }
+                val ok = gesture(tap, x, y, hit.first, n)
+                noteTap(x, y, now, storeSkip = true, k = k)
+                sb.append("AD: skip-to-store control '${hit.second}' $r -> tap ($x,$y)${if (glyph != null) " on the ▶| icon" else ""} try $n${if (!ok) " (gesture not delivered)" else ""} (store opens -> BACK only)\n")
+                lastNote = "廣告：按跳過（跳到商店會按返回）"
+                return 1300
             }
         }
-        // 2b) v1.88 (log 160828, AppLovin interstitial, 110 s): the skip control was an UNLABELLED small clickable View
-        // in the top-left corner ([28,104][145,223], a "▶|" icon). Nothing matched it by label, AdX found no X, BACK
-        // did nothing. A small, roughly square, clickable node in a top corner is a skip / close button candidate.
-        if (root != null && age > (if (rewarded) 30_000 else 6_000) && now - lastCornerTap > 3000) {
-            storeSpots.removeAll { now - it.third > 600_000 }
-            val c = cornerButton(root, now)
-            if (c != null) {
-                val (n, r) = c
-                val key = "c${r.centerX() / 30},${r.centerY() / 30}"
-                val t = (spotTries[key] ?: 0) + 1; spotTries[key] = t
-                lastCornerTap = now
-                val ok = n.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                sb.append("AD: unlabelled corner button $r -> ${if (ok) "ACTION_CLICK" else "tap"} (try $t)\n")
-                if (!ok) tap(r.centerX(), r.centerY())
-                noteTap(r.centerX(), r.centerY(), now); actions++
-                BotLog.add(sb.toString()); lastNote = "廣告：點角落按鈕"
-                return 1500
-            }
-        }
-        // 3) an X drawn in a corner (WebView / video ads); give it a few seconds to appear (rewarded: longer)
-        if (img != null && age > (if (rewarded) 12_000 else 4_000)) {
-            storeSpots.removeAll { now - it.third > 600_000 }
-            val h = AdX.find(img, avoid = badSpots + storeSpots.map { it.first to it.second }, log = sb)
+        // 3) v2.6：像素：角落的 X（3 秒後）優先，其次是上方的「▶|」（一進廣告就找）
+        if (img != null) {
+            val avoid = badSpots + storeSpotsXY()
+            val h = if (age > (if (rewarded) 12_000 else 3_000)) AdX.find(img, avoid = avoid, log = sb) else null
             // v1.73: an "X" inside a wide clickable element (install banner / CTA strip) or a node with an install /
             // buy label is not a close button
             val cta = if (h != null && root != null) ctaAt(root, h.x, h.y) else null
             if (h != null && cta != null) {
                 badSpots += h.x to h.y
                 sb.append("AD: corner X at (${h.x},${h.y}) lies inside $cta -> not a close button, ignored\n")
-            } else if (h != null) {
-                val key = "${h.x / 30},${h.y / 30}"
-                val n = (spotTries[key] ?: 0) + 1; spotTries[key] = n
-                if (n >= 3) badSpots += h.x to h.y          // tapped twice already, nothing happened: not the X
+            } else if (h != null && ready(key('x', h.x, h.y), now, 3)) {
+                val n = bump(key('x', h.x, h.y), now)
+                if (n >= 3) badSpots += h.x to h.y          // third try: after this one, give the spot up
                 sb.append("AD: tap corner X at (${h.x},${h.y}) try $n\n")
-                BotLog.add(sb.toString())
-                tap(h.x, h.y); actions++; noteTap(h.x, h.y, now)
+                tap(h.x, h.y); noteTap(h.x, h.y, now, storeSkip = false, k = key('x', h.x, h.y))
                 lastNote = "廣告：點角落 X"
-                return 1500
+                return 1300
+            }
+            if (skipOk && age > 800) {
+                val g = AdX.findSkip(img, avoid = avoid, log = sb)
+                val gk = g?.let { key('g', it.x, it.y) } ?: ""
+                if (g != null && ready(gk, now, 6) && (root == null || ctaAt(root, g.x, g.y) == null)) {
+                    val n = bump(gk, now)
+                    sb.append("AD: tap ▶| skip icon at (${g.x},${g.y}) try $n (found from pixels)\n")
+                    tap(g.x, g.y); noteTap(g.x, g.y, now, storeSkip = true, k = gk)
+                    lastNote = "廣告：點「▶|」跳過"
+                    return 1300
+                }
+            }
+        }
+        // 2b) v1.88 (log 160828, AppLovin interstitial, 110 s): the skip control was an UNLABELLED small clickable View
+        // in the top-left corner ([28,104][145,223], a "▶|" icon). A small, roughly square, clickable node in a top corner
+        // is a skip / close button candidate.
+        if (root != null && age > (if (rewarded) 30_000 else 6_000)) {
+            val c = cornerButton(root, now)
+            if (c != null) {
+                val (node, r) = c
+                val k = key('c', r.centerX(), r.centerY())
+                val n = bump(k, now)
+                val ok = gesture(tap, r.centerX(), r.centerY(), node, n)
+                sb.append("AD: unlabelled corner button $r -> tap try $n${if (!ok) " (gesture not delivered)" else ""}\n")
+                noteTap(r.centerX(), r.centerY(), now, storeSkip = false, k = k)
+                lastNote = "廣告：點角落按鈕"
+                return 1300
             }
         }
         // 4) system BACK once the ad has run long enough (many ads accept it after their countdown)
-        if (age > (if (rewarded) 35_000 else 20_000) && now - lastBack > 8000) {
-            lastBack = now; actions++
-            sb.append("AD: no close control found -> BACK\n"); BotLog.add(sb.toString())
+        if (age > (if (rewarded) 35_000 else 20_000) && now - lastBack > 8000 && now >= graceUntil) {
+            lastBack = now; backs++; actions++
+            sb.append("AD: no close control found -> BACK #$backs\n")
             svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
             lastNote = "廣告：按返回鍵"
-            return 1500
+            return 1300
         }
-        if (sb.isNotEmpty()) BotLog.add(sb.toString())
-        if (age > 150_000) { lastNote = "廣告 ${age / 1000}s 還關不掉，請手動關掉（關掉後自動繼續）"; return 2000 }
-        lastNote = "廣告 ${age / 1000}s：等關閉鈕出現…"
-        return 1000
+        // 5) v2.6：100 秒以上、返回鍵也試過 3 次都沒用 → 重新開啟遊戲（關掉卡住的廣告畫面）。每段廣告最多 2 次。
+        if (age > 100_000L * (relaunches + 1) && backs >= 3 && relaunches < 2 && now >= graceUntil) {
+            relaunches++
+            sb.append("AD: ${age / 1000}s and nothing closes it -> restart the game's screens (#$relaunches)\n")
+            lastNote = "廣告關不掉：重新開啟遊戲"
+            return RELAUNCH_HARD
+        }
+        return null
+    }
+
+    /** 商店／瀏覽器在前景：只按返回。v2.6：返回 4 次還在 → 請 bot 把遊戲叫回前景（舊版 8 次後直接停止 bot） */
+    private fun storeStep(now: Long): Long {
+        if (now - lastStoreBack < 1500) return 400
+        // v1.73/v1.75: our own tap opened the store. User 11/30: real skip buttons can open a page too, so a spot is
+        // only remembered when the tap came in the first 15 s of the ad (before any real skip/close shows up);
+        // later ones are not remembered (the install-banner check, ctaAt, still guards the corner X)
+        if (lastTapAt > 0 && now - lastTapAt < 3500) {
+            if (lastTapStoreSkip) {
+                val n = spots[lastTapKey]?.let { it.storeOpens++; it.storeOpens } ?: 0
+                BotLog.add("AD: the skip-to-store control opened the store (expected, $n time(s) from this spot) -> BACK" +
+                    if (n >= 2) "; not tapping that spot again in this ad" else ", still allowed next time")
+            }
+            else if (lastTapAge < 15_000) {
+                storeSpots += Triple(lastTapX, lastTapY, now)
+                BotLog.add("AD: the tap at ($lastTapX,$lastTapY) ${lastTapAge / 1000}s into the ad opened the store -> never tapping there again")
+            } else BotLog.add("AD: the tap at ($lastTapX,$lastTapY) ${lastTapAge / 1000}s into the ad opened the store (late: may be a real skip that opens a page) -> not remembered")
+            lastTapAt = 0
+        }
+        storeBacks++; lastStoreBack = now
+        if (storeBacks > 4 && relaunches < 3 && now >= graceUntil) {
+            relaunches++; storeBacks = 0
+            BotLog.add("AD: BACK does not leave $fgPkg -> bring the game back (#$relaunches)")
+            lastNote = "商店退不回遊戲：重新開啟遊戲"
+            return RELAUNCH
+        }
+        BotLog.add("AD: store/browser in front ($fgPkg) -> BACK #$storeBacks (nothing tapped there)")
+        svc.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
+        lastNote = "廣告跳到商店 → 返回"
+        return 1500
+    }
+
+    private fun storeSpotsXY() = storeSpots.map { it.first to it.second }
+
+    /**
+     * v2.6：手勢點擊（真的觸控，WebView 裡的按鈕才會反應）；第 3 次起再補一次 ACTION_CLICK（少數原生按鈕被透明層蓋住時）。
+     * 回傳手勢是否送達。
+     */
+    private fun gesture(tap: (Int, Int) -> Boolean, x: Int, y: Int, node: AccessibilityNodeInfo?, attempt: Int): Boolean {
+        val ok = tap(x, y)
+        if (attempt >= 3 && node != null) try { node.performAction(AccessibilityNodeInfo.ACTION_CLICK) } catch (_: Throwable) {}
+        return ok
     }
 
     /**
@@ -276,8 +407,8 @@ class AdCloser(private val svc: AccessibilityService) {
             val r = Rect(); n.getBoundsInScreen(r)
             val big = r.width().toLong() * r.height() > area * 6 / 10
             if (big && (cls.contains("WebView") || cls.contains("VideoView") || cls.contains("TextureView") && id.isNotEmpty())) found = true
-            if (Regex("close|skip|call.?to.?action|cta|ad_?choice|privacy").containsMatchIn(id)) found = true
-            if (Regex("(?i)^(close( ad| button)?|skip( ad)?|關閉|跳過)$").containsMatchIn(label(n).substringBefore("|id="))) found = true
+            if (AD_ID.containsMatchIn(id)) found = true
+            if (AD_LABEL.containsMatchIn(label(n).substringBefore("|id="))) found = true
             // v1.91 (log 172407): a Meta (AudienceNetworkActivity) ShopBack ad has no WebView/VideoView/close id, the picture
             // was read as the game and the bot tapped into it (Play Store opened). The game's own window (Unity) carries
             // no text at all: any visible text inside an ad SDK's window means the ad is still there.
@@ -287,10 +418,11 @@ class AdCloser(private val svc: AccessibilityService) {
         return found
     }
 
-    private var lastCornerTap = 0L
     /** v1.88: a small unlabelled clickable node in a top corner (skip / close icon without text) */
     private fun cornerButton(root: AccessibilityNodeInfo, now: Long): Pair<AccessibilityNodeInfo, Rect>? {
         val sw = screenW(); val sh = screenH()
+        // v2.6：像素範圍依寬度換算（原本 50..230 是 1080 寬的手機量的）
+        val lo = px1080(50); val hi = px1080(230)
         val q = ArrayDeque<AccessibilityNodeInfo>(); q += root; var seen = 0
         var best: Pair<AccessibilityNodeInfo, Rect>? = null
         while (q.isNotEmpty() && seen < 2000) {
@@ -299,13 +431,13 @@ class AdCloser(private val svc: AccessibilityService) {
             if (!n.isClickable || !n.isVisibleToUser) continue
             val r = Rect(); n.getBoundsInScreen(r)
             val w = r.width(); val h = r.height()
-            if (w !in 50..230 || h !in 50..230 || w > h * 2 || h > w * 2) continue
+            if (w !in lo..hi || h !in lo..hi || w > h * 2 || h > w * 2) continue
             if (r.centerY() > sh * 0.15f) continue
             if (r.centerX() > sw * 0.22f && r.centerX() < sw * 0.78f) continue
             val l = label(n)
             if (BAD.containsMatchIn(l)) continue
             if (l.split('|').any { !it.startsWith("id=") && it.length > 3 }) continue        // has real words: step 2 judges those
-            if ((spotTries["c${r.centerX() / 30},${r.centerY() / 30}"] ?: 0) >= 3) continue
+            if (!ready(key('c', r.centerX(), r.centerY()), now, 3, 3000)) continue
             if (storeSpots.any { Math.abs(it.first - r.centerX()) < 60 && Math.abs(it.second - r.centerY()) < 60 }) continue
             if (ctaAt(root, r.centerX(), r.centerY()) != null) continue
             if (best == null || r.centerY() < best.second.centerY()) best = n to r
@@ -313,8 +445,11 @@ class AdCloser(private val svc: AccessibilityService) {
         return best
     }
 
-    /** v1.73: the wide clickable element (banner, CTA strip) or install/buy-labelled node containing (x, y), if any */
-    private fun ctaAt(root: AccessibilityNodeInfo, x: Int, y: Int): String? {
+    /**
+     * v1.73: the wide clickable element (banner, CTA strip) or install/buy-labelled node containing (x, y), if any.
+     * v2.6：[except] = 要點的控制項本身（和它可點的父節點）不算（寬一點的「Skip」按鈕不會被當成橫幅）。
+     */
+    private fun ctaAt(root: AccessibilityNodeInfo, x: Int, y: Int, except: List<AccessibilityNodeInfo> = emptyList()): String? {
         val q = ArrayDeque<AccessibilityNodeInfo>(); q += root; var seen = 0
         val r = Rect(); val sw = screenW(); val area = sw.toLong() * screenH()
         while (q.isNotEmpty() && seen < 1500) {
@@ -322,6 +457,7 @@ class AdCloser(private val svc: AccessibilityService) {
             for (i in 0 until n.childCount) n.getChild(i)?.let { q += it }
             n.getBoundsInScreen(r)
             if (!r.contains(x, y)) continue
+            if (except.any { it == n }) continue
             val l = label(n)
             if (BAD.containsMatchIn(l)) return "'$l' $r"
             val full = r.width().toLong() * r.height() > area / 2
@@ -331,14 +467,33 @@ class AdCloser(private val svc: AccessibilityService) {
     }
 
     // ---- node tree helpers
+
+    /**
+     * v2.6：前景 App 的視窗。先找「前景套件」的應用程式視窗，再退回 rootInActiveWindow；
+     * 永遠不回傳系統介面（通知欄）或自己的懸浮按鈕。舊版在使用者拉下通知欄時回傳 SystemUI 的整棵樹（12/05 23:23:06）。
+     */
     private fun rootOfApp(): AccessibilityNodeInfo? {
-        val r = try { svc.rootInActiveWindow } catch (_: Throwable) { null }
-        if (r != null && r.packageName?.toString() != svc.packageName) return r
-        return try { svc.windows.mapNotNull { it.root }.firstOrNull { it.packageName?.toString() == fgPkg } } catch (_: Throwable) { null }
+        val own = svc.packageName
+        try {
+            // 上層的視窗先（廣告畫面蓋在遊戲畫面上時，兩個都是遊戲套件的應用程式視窗）
+            for (w in svc.windows.sortedByDescending { it.layer }) {
+                if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+                val r = w.root ?: continue
+                if (r.packageName?.toString() == fgPkg) return r
+            }
+        } catch (_: Throwable) {}
+        val r = try { svc.rootInActiveWindow } catch (_: Throwable) { null } ?: return null
+        val p = r.packageName?.toString()
+        return if (p == own || p == SYSTEMUI) null else r
     }
 
-    private fun screenH() = svc.resources.displayMetrics.heightPixels
-    private fun screenW() = svc.resources.displayMetrics.widthPixels
+    /** 通知欄／快速設定拉下來了（系統介面是目前互動中的視窗，而且蓋住大半個畫面） */
+    private fun systemUiOnTop(): Boolean = try {
+        val r = svc.rootInActiveWindow
+        if (r == null || r.packageName?.toString() != SYSTEMUI) false
+        else { val b = Rect(); r.getBoundsInScreen(b); b.height() > screenH() / 2 }
+    } catch (_: Throwable) { false }
+
     /** top 18 % or bottom 13 % of the screen (user: corners / edges only) */
     private fun edge(r: Rect): Boolean { val h = screenH(); return r.centerY() < h * 0.18f || r.centerY() > h * 0.87f }
     private fun small(r: Rect) = r.width() in 1..(screenW() * 45 / 100) && r.height() in 1..(screenH() / 8)
@@ -361,46 +516,49 @@ class AdCloser(private val svc: AccessibilityService) {
             if (!n.isVisibleToUser) continue
             val l = label(n); if (l.isEmpty()) continue
             n.getBoundsInScreen(r)
+            if (r.isEmpty || r.right <= 0 || r.bottom <= 0 || r.left >= screenW() || r.top >= screenH()) continue    // 畫面外
             if (pred(l, r)) { val y = r.centerY(); if (y < bestY) { bestY = y; best = n to l } }   // the topmost one
         }
         return best
     }
 
-    private fun click(n: AccessibilityNodeInfo, tap: (Int, Int) -> Boolean, sb: StringBuilder, what: String, root: AccessibilityNodeInfo?): Boolean {
+    /**
+     * 點一個有標籤的控制項。v2.6：一律手勢點擊（位置見 [tapPointFor]）；同一位置最多 [max] 次、間隔 2.5 秒。
+     * 可點的父節點若是安裝／商店按鈕，或點擊位置落在安裝橫幅裡，就不點。
+     */
+    private fun click(n: AccessibilityNodeInfo, tap: (Int, Int) -> Boolean, sb: StringBuilder, what: String, root: AccessibilityNodeInfo?,
+                      now: Long, kind: Char, max: Int): Boolean {
         val r = Rect(); n.getBoundsInScreen(r)
-        val key = "n${r.centerX() / 30},${r.centerY() / 30}"
-        val tries = (spotTries[key] ?: 0) + 1; spotTries[key] = tries
-        if (tries > 3) { sb.append("AD: $what at $r tried 3x already – skipping\n"); return false }
+        val k = key(kind, r.centerX(), r.centerY())
+        if (!ready(k, now, max)) return false
         // the node itself or a clickable parent that is still a small control
         var c: AccessibilityNodeInfo? = n; var depth = 0
         while (c != null && !c.isClickable && depth < 3) { c = c.parent; depth++ }
         val cr = Rect(); c?.getBoundsInScreen(cr)
         // v1.79: the clickable parent is what really gets clicked: its own label must not be install / buy / store
         if (c != null && c !== n && BAD.containsMatchIn(label(c))) {
-            spotTries[key] = 99; sb.append("AD: $what sits in '${label(c)}' -> not clicking\n"); return false
+            ban(k, now); sb.append("AD: $what sits in '${label(c)}' -> not clicking\n"); return false
         }
-        val ok = c != null && c.isClickable && small(cr) && c.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-        // v1.79: a raw tap at the label's centre lands on whatever is clickable there; inside an install banner / CTA
-        // strip (or a big clickable parent) that is the ad itself -> never tap blind there
-        if (!ok) {
-            val cta = if (root != null) ctaAt(root, r.centerX(), r.centerY()) else null
-            if (cta != null || (c != null && c.isClickable && !small(cr))) {
-                spotTries[key] = 99
-                sb.append("AD: $what at $r not clickable by itself and lies inside ${cta ?: "a big clickable area $cr"} -> not tapping\n")
-                return false
-            }
+        val t = (spots[k]?.tries ?: 0) + 1
+        val (x, y) = tapPointFor(r.left, r.top, r.right, r.bottom, t, screenW())
+        // v1.79: a tap inside an install banner / CTA strip (or a big clickable parent) is the ad itself -> never tap there
+        val cta = if (root != null) ctaAt(root, x, y, listOfNotNull(n, c)) else null
+        if (cta != null || (c != null && c.isClickable && !small(cr))) {
+            ban(k, now)
+            sb.append("AD: $what at $r lies inside ${cta ?: "a big clickable area $cr"} -> not tapping\n")
+            return false
         }
-        sb.append("AD: click $what at $r -> ${if (ok) "ACTION_CLICK" else "tap"} (try $tries)\n")
-        if (!ok) tap(r.centerX(), r.centerY())
-        noteTap(r.centerX(), r.centerY(), System.currentTimeMillis())
-        actions++
+        bump(k, now)
+        val ok = gesture(tap, x, y, c ?: n, t)
+        sb.append("AD: click $what at $r -> tap ($x,$y) try $t${if (!ok) " (gesture not delivered)" else ""}\n")
+        noteTap(x, y, now, storeSkip = false, k = k)
         return true
     }
 
     private fun dump(root: AccessibilityNodeInfo): String {
         val sb = StringBuilder(); val r = Rect()
         fun rec(n: AccessibilityNodeInfo, d: Int) {
-            if (sb.length > 6000) return
+            if (sb.length > 6000 || d > 40) return
             n.getBoundsInScreen(r)
             val l = label(n)
             if (l.isNotEmpty() || n.isClickable) sb.append("  ".repeat(minOf(d, 12))).append(n.className?.toString()?.substringAfterLast('.')).append(' ')

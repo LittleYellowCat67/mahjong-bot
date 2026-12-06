@@ -304,8 +304,9 @@ object TileBank {
      * 存學到的種類：MJOL v1 | 牌面尺寸 | 下一個編號 | 種類數 | (編號, 別名的「名稱」或空字串, 樣本數, 樣本…)。
      * 別名存名稱而不是編號：換了圖庫檔（種類編號可能不同）仍對得上；對不上的別名讀檔時丟掉。
      */
+    /** v2.6：回傳實際存了幾種 */
     @Synchronized
-    fun saveOnline(out: java.io.OutputStream) {
+    fun saveOnline(out: java.io.OutputStream): Int {
         val d = java.io.DataOutputStream(out.buffered())
         d.write("MJOL".toByteArray()); d.writeInt(1); d.writeInt(Face.W); d.writeInt(Face.H)
         d.writeInt(nextOnline)
@@ -321,6 +322,7 @@ object TileBank {
         // 內建種類之間不會有別名；線上種類 → 內建種類的別名已隨各種類寫入
         d.flush()
         onlineDirty = false
+        return ids.size
     }
 
     /** 讀回學到的種類（取代目前的線上種類）。回傳種類數；格式不符時不變動並丟出例外。 */

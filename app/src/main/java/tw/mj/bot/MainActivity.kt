@@ -19,6 +19,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Logger.init(this)
+        Diag.installCrashHandler(this)
         val p = getSharedPreferences("cfg", 0)
         // v1.3：本版以辨識品質與完整實機紀錄優先，升級後恢復錄影。
         if (!p.getBoolean("performanceDefaultsV13", false)) {
@@ -32,7 +33,9 @@ class MainActivity : Activity() {
         root.addView(TextView(this).apply {
             textSize = 16f
             text = "1. 到無障礙設定開啟 MahjongBot\n" +
-                "2. 要錄影的話，按「開始螢幕擷取」並同意（每次開機或重開 App 都要再按一次）\n" +
+                "2. 要錄影的話，按「開始螢幕擷取」並同意（每次開機或重開 App 都要再按一次）。" +
+                "vivo 在打開相簿、設定等「隱私應用程式」時會遮擋／停止螢幕共用：通知欄出現「已遮擋隱私應用程式」時按「繼續共用」，" +
+                "被停止了就回來再按一次「開始螢幕擷取」\n" +
                 "3. 進入 Vita 麻將關卡，按懸浮的 ▶ 開始、■ 停止（按住可拖動）\n" +
                 "4. 有問題就按「匯出並分享 log」（也會存一份在「下載」）\n"
         })
@@ -45,6 +48,7 @@ class MainActivity : Activity() {
         root.addView(Button(this).apply {
             text = "開始螢幕擷取（錄影用）"
             setOnClickListener {
+                if (CaptureService.instance != null) Toast.makeText(this@MainActivity, "螢幕擷取已在執行，同意後會重新開始", Toast.LENGTH_SHORT).show()
                 val mpm = getSystemService(MediaProjectionManager::class.java)
                 val i = if (Build.VERSION.SDK_INT >= 34) mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
                 else mpm.createScreenCaptureIntent()
@@ -82,10 +86,26 @@ class MainActivity : Activity() {
             isChecked = p.getBoolean("memory", true)
             setOnCheckedChangeListener { _, c -> p.edit().putBoolean("memory", c).apply() }
         })
+        // v2.6：卡住時自動恢復
+        root.addView(CheckBox(this).apply {
+            text = "自動開回遊戲（停在桌面／商店 20 秒以上、廣告 100 秒以上關不掉、非關卡畫面卡住時重新開啟遊戲；30 分鐘最多 6 次）"
+            isChecked = p.getBoolean(BotService.RELAUNCH_KEY, true)
+            setOnCheckedChangeListener { _, c -> p.edit().putBoolean(BotService.RELAUNCH_KEY, c).apply() }
+        })
+        root.addView(CheckBox(this).apply {
+            text = "執行中被系統關掉後自動繼續（無障礙服務重新連上 8 秒後自動按 ▶；30 分鐘最多 3 次）"
+            isChecked = p.getBoolean(BotService.AUTO_RESUME_KEY, true)
+            setOnCheckedChangeListener { _, c -> p.edit().putBoolean(BotService.AUTO_RESUME_KEY, c).apply() }
+        })
         root.addView(Button(this).apply {
             // v2.1：學到的新牌（圖庫沒有的圖案）會存檔沿用；學錯時可以清掉重學
             text = "清除學到的新牌（目前 ${TileBank.onlineClasses} 種）"
             setOnClickListener {
+                // v2.6：bot 執行中不能清（主迴圈正在讀寫同一份資料，清到一半會讓辨識出錯）
+                if (BotService.isRunning) {
+                    Toast.makeText(this@MainActivity, "請先按懸浮的 ■ 停止 bot 再清除", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
                 TileBank.resetOnline()
                 java.io.File(filesDir, BotService.LEARNED_FILE).delete()
                 text = "清除學到的新牌（目前 0 種）"
@@ -111,18 +131,26 @@ class MainActivity : Activity() {
         })
         root.addView(Button(this).apply {
             text = "匯出並分享 log"
-            setOnClickListener {
-                val (n, uri) = runCatching { Logger.export(this@MainActivity) }
-                    .getOrElse { ("失敗：" + it.message) to null }
-                Toast.makeText(this@MainActivity, n, Toast.LENGTH_LONG).show()
-                if (uri != null) {
-                    val send = Intent(Intent.ACTION_SEND).apply {
-                        type = "application/zip"
-                        putExtra(Intent.EXTRA_STREAM, uri)
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            setOnClickListener { b ->
+                // v2.6：打包在背景執行緒做（上百張截圖要好幾秒，舊版在主執行緒做，畫面會卡住、可能被判定沒有回應）
+                b.isEnabled = false
+                Toast.makeText(this@MainActivity, "打包中…", Toast.LENGTH_SHORT).show()
+                Thread {
+                    val (n, uri) = runCatching { Logger.export(this@MainActivity) }
+                        .getOrElse { ("失敗：" + it.message) to null }
+                    runOnUiThread {
+                        b.isEnabled = true
+                        Toast.makeText(this@MainActivity, n, Toast.LENGTH_LONG).show()
+                        if (uri != null) {
+                            val send = Intent(Intent.ACTION_SEND).apply {
+                                type = "application/zip"
+                                putExtra(Intent.EXTRA_STREAM, uri)
+                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            }
+                            try { startActivity(Intent.createChooser(send, "分享 log")) } catch (_: Throwable) {}
+                        }
                     }
-                    startActivity(Intent.createChooser(send, "分享 log"))
-                }
+                }.start()
             }
         })
         root.addView(Button(this).apply {
@@ -139,8 +167,12 @@ class MainActivity : Activity() {
     override fun onResume() { super.onResume(); refresh() }
 
     private fun refresh() {
+        val cap = CaptureService.instance != null
+        val stopped = CaptureService.stoppedAt
         state.text = "MahjongBot v${BuildInfo.VERSION}\n" +
-            "螢幕擷取：" + (if (CaptureService.instance != null) "已開啟（可錄影）" else "未開啟（不錄影，用無障礙截圖）") + "\n"
+            "螢幕擷取：" + (if (cap) "已開啟（可錄影）" else "未開啟（不錄影，用無障礙截圖）") +
+            (if (!cap && stopped > 0) "（${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date(stopped))} 被停止）" else "") + "\n" +
+            "上次程序結束：" + Diag.lastExitSummary(this) + "\n"
     }
 
     @Deprecated("Deprecated in Java")
