@@ -444,6 +444,10 @@ class BotService : AccessibilityService() {
      *  - 硬體緩衝區一定關閉。
      */
     private fun capture(): Bitmap? {
+        // v2.11（12/07 log 093130：一直出現「截圖失敗 code=3」= 要求得太快）：兩次無障礙截圖至少隔 350 ms
+        val wait = lastA11yReq + 350 - System.currentTimeMillis()
+        if (wait > 0) try { Thread.sleep(wait) } catch (_: InterruptedException) {}
+        lastA11yReq = System.currentTimeMillis()
         val latch = CountDownLatch(1)
         // 0 = 等待中、1 = 已交付、2 = 已放棄（逾時）
         val state = AtomicInteger(0)
@@ -465,7 +469,10 @@ class BotService : AccessibilityService() {
                     }
                 }
                 override fun onFailure(code: Int) {
-                    try { Logger.log("截圖失敗 code=$code") } finally { latch.countDown() }
+                    try {
+                        val t = System.currentTimeMillis()
+                        if (code != 3 || t - a11yFailLog > 60_000) { a11yFailLog = t; Logger.log("截圖失敗 code=$code" + if (code == 3) "（要求太快；之後一分鐘內不再記）" else "") }
+                    } finally { latch.countDown() }
                 }
             })
         } catch (t: Throwable) {
@@ -546,28 +553,41 @@ class BotService : AccessibilityService() {
      */
     private var projBlank = 0
     private var bothBlackLog = 0L
+    /** v2.11：這次執行中已確認螢幕擷取會全黑（無障礙截圖正常） */
+    private var projBlackKnown = false
+    /** v2.11：上一次要求無障礙截圖的時間（系統規定兩次至少隔約 333 ms，太快會回 code=3） */
+    @Volatile private var lastA11yReq = 0L
+    private var a11yFailLog = 0L
     private var preferA11yUntil = 0L
     private fun fullImg(): Img? {
         val cap = CaptureService.instance
-        if (cap != null && System.currentTimeMillis() >= preferA11yUntil) {
+        val now = System.currentTimeMillis()
+        if (cap != null && now >= preferA11yUntil) {
             val g = cap.grab()
             if (g != null) {
                 // v2.10（12/07 log 085107）：我們自己的資訊面板和控制列也會被截進來，舊的 looksBlank（整張 20×20 取樣）
                 // 因此永遠不成立 → 這條後備從沒啟動過。改成「畫面中段全黑」（AdX.blackout，避開面板和控制列）。
-                if (!g.looksBlank() && !AdX.blackout(g)) { projBlank = 0; return g }
-                if (++projBlank < 8) return g         // 廣告載入、轉場時短暫全黑是正常的
+                if (!g.looksBlank() && !AdX.blackout(g)) {
+                    if (projBlackKnown) { projBlackKnown = false; Logger.log("螢幕擷取恢復正常 → 改回螢幕擷取") }
+                    projBlank = 0; return g
+                }
+                // v2.11（12/07 log 093130：這支手機的螢幕擷取一直是黑的；10 分鐘後改回螢幕擷取時，全黑的截圖又進了
+                // 主迴圈，點擊核對看到「托盤 0 張」而學錯牌）：已知螢幕擷取會黑掉時，第一張黑的就改用無障礙截圖；
+                // 第一次也只等 2 張（舊版 8 張）。
+                if (!projBlackKnown && ++projBlank < 2) return g
                 projBlank = 0
                 val a = a11yImg()
                 if (a != null && !a.looksBlank() && !AdX.blackout(a)) {
-                    preferA11yUntil = System.currentTimeMillis() + 600_000
-                    Logger.log("螢幕擷取連續 8 張全黑，無障礙截圖卻正常 → 10 分鐘內改用無障礙截圖（螢幕共用可能被系統遮擋；vivo 請在通知欄按「繼續共用」）")
+                    preferA11yUntil = now + 600_000
+                    if (!projBlackKnown) Logger.log("螢幕擷取全黑，無障礙截圖卻正常 → 改用無障礙截圖（每 10 分鐘再試一次螢幕擷取；螢幕共用可能被系統遮擋，vivo 請在通知欄按「繼續共用」）")
+                    projBlackKnown = true
                     return a
                 }
-                if (a != null && System.currentTimeMillis() - bothBlackLog > 60_000) {
-                    bothBlackLog = System.currentTimeMillis()
+                if (a != null && now - bothBlackLog > 60_000) {
+                    bothBlackLog = now
                     Logger.log("螢幕擷取和無障礙截圖都是全黑（只看得到我們自己的面板）→ 最上層的視窗受保護（廣告，或遊戲自己的畫面）")
                 }
-                return g
+                return a ?: g
             }
         }
         return a11yImg()
@@ -1222,7 +1242,7 @@ class BotService : AccessibilityService() {
             oosNoButtons = 0
 
             val t1 = System.currentTimeMillis()
-            val rf = Recognizer.recognize(a)
+            var rf = Recognizer.recognize(a)
             val tRec = System.currentTimeMillis() - t1
             phases.add(PhaseClock.RECOG, tRec)
 
@@ -1268,7 +1288,12 @@ class BotService : AccessibilityService() {
             val memNote = memTiles.apply(rf)
 
             // ---- 核對上一次點擊的結果
-            val lt = last
+            // v2.11（12/07 09:26:32：點下蜂蜜罐後的下一張截圖是全黑的（螢幕擷取被遮住），托盤「從 2 張變 0 張」被當成
+            // 遊戲把蜂蜜罐和金魚草配掉 → 永久記成「N11 ≡ F_snap」，之後蜂蜜罐都被當成金魚草）：
+            // 只有看得到關卡托盤、而且不是全黑的截圖才核對；否則保留這一下，等下一張正常的截圖再核對。
+            val verifiable = a.trayVisible && !AdX.blackout(s.img)
+            if (last != null && !verifiable) Logger.log("  這張截圖看不到關卡托盤（或全黑），先不核對上一下點擊")
+            val lt = if (verifiable) last else null
             var tapEffective = false
             var outcome: ExperiencePolicy.TapOutcome? = null
             if (lt != null) {
@@ -1346,7 +1371,7 @@ class BotService : AccessibilityService() {
                     Logger.log("  經驗圖：記錄這一步（${if (rec) "高信心" else "低信心：${if (outcome != ExperiencePolicy.TapOutcome.SUCCESS) "結果和預期不同" else if (lt.status == Status.PROBE) "探測不確定的牌" else "托盤和記錄不一致"}"}），軌跡 ${experience.steps} 步")
                 }
             }
-            last = null
+            if (verifiable) last = null
             if (trayN == 0 && trayModel == null) trayModel = ArrayList()   // 托盤空了就能重新記錄
             if (trayN == 0) badgeTray.clear()
 
@@ -1491,7 +1516,12 @@ class BotService : AccessibilityService() {
                 if (wasWin) {
                     // v2.5 D：沒被遊戲確認的線上種類只在那一關用
                     val dropped = TileBank.dropUnverified()
-                    if (dropped > 0) Logger.log("  換關：丟掉 $dropped 個沒被遊戲確認的線上種類（不存檔）")
+                    if (dropped > 0) {
+                        Logger.log("  換關：丟掉 $dropped 個沒被遊戲確認的線上種類（不存檔）")
+                        // v2.11（12/07 09:16:49：這一幀剛建立的 N0、N1 馬上被丟掉，規劃卻還用 N0 → 第一步放進托盤的牌之後永遠配不到）：
+                        // 丟掉之後重新辨識這一幀
+                        Recognizer.reset(); rf = Recognizer.recognize(a)
+                    }
                     experience.reset()
                 }
                 resetLevelState()

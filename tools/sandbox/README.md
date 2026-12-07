@@ -18,3 +18,10 @@ PURE=$(grep -L "^import android" app/src/main/java/tw/mj/bot/*.kt)
 cd app && java -Xmx3g -cp out:$G/kotlin-stdlib-2.0.21.jar:$G/junit-4.13.2.jar:$G/hamcrest-core-1.3.jar org.junit.runner.JUnitCore tw.mj.bot.XxxTest
 ```
 測試要在 `app/` 目錄執行（讀 `src/test/resources`、`src/main/assets`）。輸出中文要加 `-Dstdout.encoding=UTF-8`。
+
+v2.11 新增：
+| 檔案 | 用途 |
+|---|---|
+| `DrawTool.kt` | 把偵測到的牌框畫在截圖上（紅＝可點、藍＝被壓、橘＝被夾，虛線＝格點補的）：`java DrawToolKt tiles.bin 截圖 輸出.png` |
+| `SeqLearnTool.kt` | 依序跑一串截圖（模擬實機學新牌），印出每次建立線上種類的位置，並輸出學到的種類圖：`java SeqKt tiles.bin 輸出.png 截圖...` |
+| `VisionDbgTool.kt` | 設定 `Vision.dbg` 範圍，印出該範圍內的上緣與種子：`java DbgKt 截圖 x0 y0 x1 y1` |

@@ -23,6 +23,12 @@ class Tile(
     var face: Face? = null
     /** v2.2：牌面右上角有「IQ+N」藍色緞帶（加分牌）。緞帶的範圍在辨識時遮掉，所以和沒有緞帶的同種牌比得起來。 */
     var badge = false
+    /**
+     * v2.11：牌面中段有另一張牌的長上緣橫過（「接縫」）：這張牌其實被一張沒偵測到的牌疊到一部分
+     * （12/07 log 093130：(480,821) 的二筒下半被熊貓 x2 疊住、(543,355) 的金魚框被糖果罐疊住，都被學成假種類）。
+     * 只用來禁止拿它建立新種類，不改變「可點」的判斷。
+     */
+    var seam = false
     /** v2.2：立體格點判斷出的「同一層、左／右隔壁」的牌（索引）；null = 沒有格點資訊（規劃器改用舊的距離判斷）。 */
     var nbrL: List<Int>? = null
     var nbrR: List<Int>? = null
@@ -236,6 +242,42 @@ object Vision {
      * 量測（log 中的盤面）：這種假偵測的深色帶 7 列；被上層牌壓住的真牌，框內只有 1 列描邊。
      * 牌面上的字（例如「三」的橫畫）不會寬到 9 成；紅色的圖片牌（亮度約 100）也不算深色。
      */
+    /**
+     * v2.11：上緣是不是「上層牌陰影的那條線」（12/07 log 093130，IQ+6 向日葵和它右邊的金魚草）：上層牌底下的陰影是一條
+     * 深色線，下面接一條較亮的帶子，再下面 10～15 px 才是這張牌真正的深色描邊、然後才是（被陰影壓暗的）牌面。
+     * 舊版把第一條線當成上緣，整張牌框高 13 px，牌面錯位 → 認不得，還被學成新的「線上種類」。
+     * 在上緣下方 6～18 px 找第二條幾乎全黑、很均勻的線（中間要先有較亮的帶子）；找到就把上緣移到那條線。
+     * 真正的上緣下方是牌面（陰影裡是由暗漸亮），不會再出現一條全黑的線。只看牌面左側 40%（右上角可能有 IQ 緞帶）。
+     */
+    private fun refineTop(img: Img, l: Int, t: Int, unit: Float): Int {
+        val xa = max(0, l + 6); val xb = min(img.w - 1, l + (0.40f * unit).toInt())
+        if (xb - xa < 10) return t
+        fun rowStat(y: Int): IntArray {
+            var sum = 0; var mx = 0; var n = 0
+            var x = xa
+            while (x < xb) {
+                val c = img.px[y * img.w + x]
+                val v = (((c shr 16) and 255) * 299 + ((c shr 8) and 255) * 587 + (c and 255) * 114) / 1000
+                sum += v; if (v > mx) mx = v; n++; x += 2
+            }
+            return intArrayOf(sum / max(1, n), mx)
+        }
+        var sawLight = false
+        for (y in t + 2..min(img.h - 6, t + 18)) {
+            val (mean, mx) = rowStat(y).let { it[0] to it[1] }
+            if (mean >= 60) { sawLight = true; continue }
+            if (y >= t + 6 && sawLight && mean < 30 && mx < 60) {
+                // 這條深線的最後一列（下一列開始變亮）就是新的上緣
+                var yy = y
+                while (yy + 1 < min(img.h, t + 24) && rowStat(yy + 1)[0] < 30) yy++
+                // 下面要是牌面：3～12 px 內要變亮
+                val below = (yy + 3..min(img.h - 1, yy + 12)).any { rowStat(it)[0] >= 90 }
+                return if (below) yy else t
+            }
+        }
+        return t
+    }
+
     private fun spansTwoTiles(img: Img, l: Int, t: Int, unit: Float): Boolean {
         val xa = l + (0.06f * unit).toInt(); val xb = min(img.w - 1, l + (1.10f * unit).toInt())
         val ya = t + (0.25f * unit).toInt(); val yb = min(img.h - 1, t + (1.30f * unit).toInt())
@@ -381,6 +423,10 @@ object Vision {
      * 被當成可點，牌面圖案也混入兩張牌，造成圖庫多出假種類。現在接受「無彩度、且比下方/右方牌面
      * 暗 70 以上」的陰影邊；遊戲提示時的螢光綠外框也視為邊線。
      */
+    /** 除錯用：設定 (x0,y0,x1,y1) 後，analyze 會把這個範圍內的上緣、種子寫進 [dbgOut]（正式執行時是 null） */
+    @JvmStatic var dbg: IntArray? = null
+    @JvmStatic val dbgOut = StringBuilder()
+
     @Synchronized
     fun analyze(img: Img): Analysis {
         val w = img.w; val h = img.h
@@ -453,6 +499,7 @@ object Vision {
         val hf = (unit * 1.40f).toInt()
 
         val cands = ArrayList<Run>()
+        dbg?.let { d -> for (rn in runs + runsAll) if (rn.y in d[1]..d[3] && rn.x0 in d[0]..d[2]) dbgOut.append("run y=${rn.y} x=${rn.x0}..${rn.x1} len=${rn.x1 - rn.x0} ${if (rn in runs) "tm" else "all"}\n") }
         for (rn in runs + runsAll) {
             val len = rn.x1 - rn.x0
             if (len < 0.8f * unit || len > 1.15f * unit) continue
@@ -460,7 +507,7 @@ object Vision {
             cands.add(rn)
         }
 
-        class Raw(val l: Int, val t: Int, val r: Int, val b: Int, val legacyCov: Boolean, val ln: Boolean, val rn: Boolean)
+        class Raw(val l: Int, val t: Int, val r: Int, val b: Int, val legacyCov: Boolean, val ln: Boolean, val rn: Boolean, val runX1: Int)
         val raws = ArrayList<Raw>()
         for (c in cands) {
             // 找左緣框線所在的那一欄
@@ -488,7 +535,9 @@ object Vision {
             }
             if (best < 0.5f || bx < 0) continue
 
-            val left = bx; val top = c.y
+            val left = bx
+            // v2.11：上層牌的陰影線（12/07 log 093130：IQ+6 加分牌和它右邊的牌被框高了 13 px）
+            val top = refineTop(img, left, c.y, unit)
             val right = left + wf; val bot = top + hf
             if (right >= w || bot >= h) continue
             if (raws.any { abs(it.l - left) < 10 && abs(it.t - top) < 10 }) continue
@@ -538,13 +587,18 @@ object Vision {
 
             val ln = sideFrac(img, top, bot, left - (0.3f * unit).toInt(), left - 3, unit) > 0.6f
             val rnb = sideFrac(img, top, bot, right + (0.05f * unit).toInt(), right + (0.35f * unit).toInt(), unit) > 0.6f
-            raws.add(Raw(left, top, right, bot, cov, ln, rnb))
+            dbg?.let { d -> if (left in d[0]..d[2] && top in d[1]..d[3]) dbgOut.append("seed ($left,$top) cov=$cov run=${c.x0}..${c.x1}@${c.y}\n") }
+            raws.add(Raw(left, top, right, bot, cov, ln, rnb, c.x1))
         }
 
         // v2.2：圖片牌的外框與裡面的圖框都會形成邊線，可能在同一張牌偵測出兩個左上角（內層的在外層右下方不到 0.25 格）。
         // 真正疊放的牌，下層牌的左上角會被上層牌蓋住、偵測不到，所以這種「巢狀」的偵測一定是同一張牌：只留外層。
+        // v2.11（12/07 log 093130：最上層的 IQ+6 向日葵 (306,378) 疊在 (288,354) 那張牌上，往右下錯開 18、24 px，
+        // 被這條規則當成「圖片框」刪掉 → 最上面、完全沒被壓住的牌不見了，下面那張變成「被不知道的牌壓住」）：
+        // 圖片的內框一定在外框裡面，所以內層的上緣不會超過外層牌的右緣；超過的是另一張疊在上面的牌，不算巢狀。
         val nested = raws.indices.filter { j -> raws.indices.any { k -> k != j &&
             raws[j].l - raws[k].l in 0..(0.25f * unit).toInt() && raws[j].t - raws[k].t in 0..(0.25f * unit).toInt() &&
+            raws[j].runX1 <= raws[k].r + 4 &&
             (raws[j].l != raws[k].l || raws[j].t != raws[k].t || j > k) } }.toHashSet()
         if (nested.isNotEmpty()) { val keep = raws.filterIndexed { j, _ -> j !in nested }; raws.clear(); raws.addAll(keep) }
 
@@ -564,6 +618,12 @@ object Vision {
         val tiles = if (pictures.isEmpty()) structural else structural + pictures
         if (tiles !== structural) lat.adopt(tiles)
         val legacyCov = BooleanArray(tiles.size) { it < raws.size && raws[it].legacyCov }
+        // v2.11：接縫（見 Tile.seam）：牌面中段（上緣下 0.3 格到底邊上 0.25 格）有一條橫過 6 成寬以上的上緣
+        for (t in tiles) {
+            val ya = t.t + (0.30f * unit).toInt(); val yb = t.b - (0.25f * unit).toInt()
+            val xa = t.l + 6; val xb = t.r - 6
+            t.seam = runsAll.any { o -> o.y in ya..yb && min(o.x1, xb) - max(o.x0, xa) >= 0.6f * unit }
+        }
         val sideL = BooleanArray(tiles.size) { if (it < raws.size) raws[it].ln else sideFrac(img, tiles[it].t, tiles[it].b, tiles[it].l - (0.3f * unit).toInt(), tiles[it].l - 3, unit) > 0.6f }
         val sideR = BooleanArray(tiles.size) { if (it < raws.size) raws[it].rn else sideFrac(img, tiles[it].t, tiles[it].b, tiles[it].r + (0.05f * unit).toInt(), tiles[it].r + (0.35f * unit).toInt(), unit) > 0.6f }
 

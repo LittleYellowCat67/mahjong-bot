@@ -76,7 +76,10 @@ object Recognizer {
             if (t.covered && t.coverUnknown) continue          // 壓在上面的牌看不到：看得到的範圍不可靠
             var r = lookup(t.l, t.t, f, next)
             // v2.2：圖片牌沒有米白色牌面、量不到邊（measured = false），只要和圖庫每一種都差很多（> [NEW_PICTURE_D]）也可以建立
-            if (!t.covered && f.full && (f.measured || r.d1 > NEW_PICTURE_D) && r.conf == TileBank.Conf.NONE && TileBank.loaded) {
+            // v2.11（12/07 log 093130：學到的 36 種線上種類大多是兩張牌拼起來的錯誤裁切，例如 (405,573)、(553,586)、
+            // (417,1052) 都是格點補出來的位置；這些假種類又把真的牌搶走 → 可點的牌認不得、不點）：
+            // 格點補出來的牌（位置是推算的）不拿來建立新種類，只拿來比對。
+            if (!t.covered && !t.inferred && !t.seam && f.full && (f.measured || r.d1 > NEW_PICTURE_D) && r.conf == TileBank.Conf.NONE && TileBank.loaded) {
                 // 新圖案：同位置上一幀也看過幾乎一樣、而且邊線量測正常的完整牌面 → 建立線上種類
                 // （v2.1：只用量測到的牌面；依幾何推算的牌面可能框錯，不能拿來當新種類的原型）
                 val p = pending.firstOrNull { abs(it.l - t.l) <= 3 && abs(it.t - t.t) <= 3 && TileBank.dist(it.f.v, f.v, null) <= 6f }
@@ -99,7 +102,9 @@ object Recognizer {
         if (TileBank.loaded) {
             // v2.2：遮掉 IQ 緞帶、或邊上被上層牌稍微疊到的可點牌（牌面 ≥ 6 成看得到）也算，比較時只比兩張都看得到的格子
             val unk = a.tiles.indices.filter { i -> val t = a.tiles[i]; val f = t.face
-                f != null && !memBack[i] && !t.covered && f.visibleCells >= 0.6f * Face.W * Face.H && rec[i]?.sure != true }
+                // v2.11：格點補出來的牌可以（沒有米白邊的圖片牌常常只靠格點找到，例如杯子蛋糕），但牌面中間有別張牌的上緣
+                // 橫過（接縫，見 Tile.seam）的不算：那是兩張牌拼起來的裁切，對稱的盤面上兩個位置會切出一樣的假牌面
+                f != null && !memBack[i] && !t.covered && !(t.inferred && t.seam) && f.visibleCells >= 0.6f * Face.W * Face.H && rec[i]?.sure != true }
             fun dm(x: Int, y: Int): Float { val fx = a.tiles[x].face!!; val fy = a.tiles[y].face!!
                 return TileBank.dist(fx.v, fy.v, Face.bothVisible(fx, fy)) }
             if (unk.size >= 2) {
