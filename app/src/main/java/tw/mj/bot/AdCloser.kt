@@ -120,6 +120,15 @@ class AdCloser(private val svc: AccessibilityService) {
     enum class Ctx { NONE, AD, STORE }
     private var textCheckAt = 0L; private var textOver = false; private var textLogAt = 0L
 
+    /** v2.9：截圖是遊戲自己的哪一種畫面（首頁、關卡、離開對話框、關卡選單；不是就 null）— BotService 設定 */
+    @Volatile var gameScreen: ((Img) -> String?)? = null
+    private var lastGameShownLog = 0L
+    /** v2.9：截圖是遊戲畫面的時間（加 10 秒）與當時的前景活動 → 這段時間、同一個活動，不當成廣告 */
+    @Volatile private var gameShownUntil = 0L
+    @Volatile private var gameShownCls = ""
+    @Volatile private var gameShownPkg = ""
+    fun noteGameShown(now: Long) { gameShownUntil = now + 10_000; gameShownCls = fgCls; gameShownPkg = fgPkg }
+
     /** v2.8：截圖全黑（受保護的廣告視窗）的有效期限；bot 或 [step] 每看到一次全黑就延長 */
     @Volatile private var blackUntil = 0L
     @Volatile var blackSince = 0L; private set
@@ -128,6 +137,8 @@ class AdCloser(private val svc: AccessibilityService) {
 
     fun context(now: Long): Ctx {
         if (now < blackUntil && fgPkg !in STORES && !isHome(fgPkg)) return Ctx.AD
+        // v2.9：截圖剛確認是遊戲自己的畫面、前景活動也沒換 → 不是廣告（換了新的活動就照常判斷）
+        if (now < gameShownUntil && fgCls == gameShownCls && fgPkg == gameShownPkg) return Ctx.NONE
         if (fgPkg in STORES && (prevFgPkg == gamePkg || now - lastAdSeen < 180_000)) return Ctx.STORE
         if (AD_CLASS.containsMatchIn(fgCls) && fgCls != gameCls) return Ctx.AD
         // another activity inside the game's package that isn't the game itself (an ad SDK we don't know by name)
@@ -369,6 +380,14 @@ class AdCloser(private val svc: AccessibilityService) {
         }
         // 4) system BACK once the ad has run long enough (many ads accept it after their countdown)
         val backAfter = if (blackNow) 8_000L else if (rewarded) 35_000L else 20_000L
+        // v2.9（使用者 12/07：卡在「Quit / Are you sure you want to quit?」）：截圖其實是遊戲自己的畫面（首頁、關卡、
+        // 離開對話框、關卡選單）→ 廣告已經不在了；在首頁按返回鍵只會跳出離開遊戲對話框。不按，交回主迴圈處理。
+        val gameShown = if (age > 4000 && img != null && !blackNow) gameScreen?.invoke(img) else null
+        if (gameShown != null) {
+            if (now - lastGameShownLog > 5000) { lastGameShownLog = now; sb.append("AD: screenshot shows the game ($gameShown) -> the ad is gone, not pressing BACK\n") }
+            noteGameShown(now)
+            return 600
+        }
         if (age > backAfter && now - lastBack > 8000 && now >= graceUntil) {
             lastBack = now; backs++; actions++
             sb.append("AD: no close control found${if (blackNow) " (screen black)" else ""} -> BACK #$backs\n")

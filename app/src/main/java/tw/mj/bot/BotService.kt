@@ -91,6 +91,11 @@ class BotService : AccessibilityService() {
         Logger.init(this)
         val exit = Diag.logExitReasons(this)
         ads = AdCloser(this)
+        // v2.9：廣告處理中，截圖若是遊戲自己的畫面就不按返回鍵（首頁按返回 = 離開遊戲對話框）
+        ads.gameScreen = { img ->
+            val sc = Screens.scene(img.scaledToWidth(Vision.W))
+            if (sc == Screens.Scene.HOME || sc == Screens.Scene.LEVEL || sc == Screens.Scene.QUIT || sc == Screens.Scene.OPTIONS) sc.label else null
+        }
         val (rw, rh) = Screen.real(this)
         ads.setScreen(rw, rh)
         loadBank()
@@ -612,6 +617,18 @@ class BotService : AccessibilityService() {
         Logger.log("=== 重新開啟遊戲（${if (hard) "先關掉遊戲的畫面再開" else "叫回前景"}）：$why")
         setBtn("■ 開遊戲")
         pauseRecordingFrom(System.nanoTime())
+        // v2.9（使用者 12/07：「要關掉的話要滑掉」— 遊戲裡的 Quit 不能用）：要真的關掉遊戲時，到「最近使用的 App」把遊戲的
+        // 卡片往上滑掉。只在遊戲本身在前景時做（這時正中間的卡片就是遊戲），否則略過、直接用啟動 Intent。
+        if (hard && ads.fgPkg == pkg) {
+            val (rw, rh) = screenReal
+            Logger.log("  關掉遊戲：開「最近使用的 App」→ 把正中間的遊戲卡片往上滑掉")
+            performGlobalAction(GLOBAL_ACTION_RECENTS)
+            if (!nap(1500, gen)) return false
+            swipe(rw * 0.5f, rh * 0.5f, rw * 0.5f, rh * 0.06f)
+            if (!nap(1000, gen)) return false
+            performGlobalAction(GLOBAL_ACTION_HOME)
+            if (!nap(800, gen)) return false
+        }
         var sent = false
         try {
             val i = packageManager.getLaunchIntentForPackage(pkg)
@@ -734,8 +751,17 @@ class BotService : AccessibilityService() {
         setRecording(false)
         finishRecording(false, "lost")   // 輸掉的那局：刪除影片（規則照舊）
         tap(668f * k, 110f * k)
-        Thread.sleep(1200)
-        tap(565f * k, 1307f * k)
+        // v2.9：確認選單（Options）真的打開了才按它的 Restart（位置用偵測到的按鈕）；2.5 秒內沒看到選單才退回固定位置
+        val until = System.currentTimeMillis() + 2500
+        var opt: Screens.Options? = null
+        Thread.sleep(700)
+        while (opt == null && System.currentTimeMillis() < until) {
+            val s = shoot() ?: break
+            opt = Screens.options(s.img)
+            if (opt == null) Thread.sleep(300)
+        }
+        if (opt != null) tap(opt.restart.cx * k, opt.restart.cy * k)
+        else { Logger.log("  沒看到關卡選單（Options）→ 點固定位置的 Restart (565,1307)"); tap(565f * k, 1307f * k) }
         Thread.sleep(3000)
     }
 
@@ -757,43 +783,87 @@ class BotService : AccessibilityService() {
     /**
      * v2.7「同步關卡」：重開本關 → 左上角返回鍵回首頁 → 從首頁的「Level N」重新進入。
      * 使用者：中途開始時只按返回不夠（盤面不會重置），要先重開再退出重進；首頁按鈕上讀得到目前第幾關。
-     * 20 秒內沒看到首頁就放棄（照常繼續，log 記錄）。
+     *
+     * v2.9（使用者 12/07 截圖：首頁的 Level 13 認不出來、卡在「Quit / Are you sure you want to quit?」）：
+     * 改成看每一張截圖是哪一種畫面（[Screens.scene]）再決定下一步：
+     *  - 關卡：還沒重開 → 點右上角選單；已重開 → 點左上角返回鍵（最多 3 次）
+     *  - 關卡選單：還沒重開 → 按選單裡的 Restart；已重開 → 點 X 關掉
+     *  - 首頁：讀 Level N、按它進入 → 完成
+     *  - 離開遊戲對話框：點 X（絕不按 Quit）；其他遊戲彈窗：點 X
+     *  - Out of space：按 Restart（也算重開了）；結果畫面：讀按鈕上的 Level N、按它
+     *  - 全黑、不認得：等（40 秒內沒回到首頁就放棄，照常繼續）
      */
     private fun syncLevel(k: Float, gen: Int): Boolean {
         Logger.log("=== 同步關卡：重開 → 回首頁 → 重新進入")
         setBtn("■ 同步關卡")
-        restart(k)
-        if (!running || loopGen.get() != gen) return false
-        tap(50f * k, 108f * k)          // 左上角返回鍵（寬 720 截圖量到的中心）
-        Thread.sleep(2500)
-        val until = System.currentTimeMillis() + 20_000
-        var backs = 1
+        var restarted = false; var menuTaps = 0; var backTaps = 0; var lastAct = 0L
+        var prev: Screens.Scene? = null
+        val until = System.currentTimeMillis() + 40_000
+        fun act(gap: Long) = System.currentTimeMillis() - lastAct >= gap
         while (running && loopGen.get() == gen && System.currentTimeMillis() < until) {
             beat("同步關卡")
             val s = shoot() ?: run { Thread.sleep(500); null } ?: continue
-            if (Screens.isHome(s.img)) {
-                val p = Screens.primaryButton(s.img)!!
-                val n = LevelOcr.read(s.img, p.b)
-                stats.pendingLevel = n
-                Logger.saveImg(s.img, "sync_home")
-                Logger.log("  首頁：按鈕 ${p.b}" + (if (n != null) "，Level $n" else "（讀不到關卡編號：${LevelOcr.lastNote}）") + "（截圖 sync_home）")
-                tap(p.b.cx * k, p.b.cy * k)
-                Thread.sleep(2500)
-                setBtn("■")
-                return true
+            val sc = Screens.scene(s.img)
+            if (sc != prev) { Logger.log("  同步：畫面＝${sc.label}"); prev = sc }
+            when (sc) {
+                Screens.Scene.HOME -> {
+                    val p = Screens.primaryButton(s.img)!!
+                    val n = LevelOcr.read(s.img, p.b)
+                    stats.pendingLevel = n
+                    Logger.saveImg(s.img, "sync_home")
+                    Logger.log("  首頁：按鈕 ${p.b}" + (if (n != null) "，Level $n" else "（讀不到關卡編號：${LevelOcr.lastNote}）") + "（截圖 sync_home）")
+                    tap(p.b.cx * k, p.b.cy * k)
+                    Thread.sleep(2500)
+                    setBtn("■")
+                    return true
+                }
+                Screens.Scene.LEVEL -> if (act(2500)) {
+                    if (!restarted) {
+                        if (menuTaps < 3) { menuTaps++; Logger.log("  同步：關卡畫面 → 點右上角選單（第 $menuTaps 次）"); tap(668f * k, 110f * k); lastAct = System.currentTimeMillis() }
+                        else { restarted = true; Logger.log("  同步：選單打不開，直接回首頁") }
+                    } else if (backTaps < 3) {
+                        backTaps++; Logger.log("  同步：已重開 → 點左上角返回鍵（第 $backTaps 次）"); tap(50f * k, 108f * k); lastAct = System.currentTimeMillis()
+                    }
+                }
+                Screens.Scene.OPTIONS -> if (act(1200)) {
+                    val o = Screens.options(s.img)!!
+                    if (!restarted) {
+                        Logger.log("  同步：關卡選單 → 按 Restart ${o.restart}")
+                        stats.attempts++; memTiles.reset(); setRecording(false); finishRecording(false, "lost")
+                        tap(o.restart.cx * k, o.restart.cy * k); restarted = true
+                    } else { Logger.log("  同步：關卡選單 → 點 X 關掉 (${o.close.x},${o.close.y})"); tap(o.close.x * k, o.close.y * k) }
+                    lastAct = System.currentTimeMillis()
+                }
+                Screens.Scene.QUIT -> if (act(1500)) {
+                    val x = Screens.quitDialog(s.img)!!
+                    Logger.log("  同步：「確定要離開遊戲？」→ 點 X (${x.x},${x.y})（不按 Quit）截圖=${Logger.saveFrame(0, s.img)}")
+                    tap(x.x * k, x.y * k); lastAct = System.currentTimeMillis()
+                }
+                Screens.Scene.OOS -> if (act(2500)) {
+                    Logger.log("  同步：Out of space → 按 Restart")
+                    tapOosRestart(k, Screens.outOfSpace(s.img)?.restart); restarted = true; lastAct = System.currentTimeMillis()
+                }
+                Screens.Scene.RESULT -> if (act(2500)) {
+                    val p = Screens.primaryButton(s.img)!!
+                    val n = LevelOcr.read(s.img, p.b)
+                    stats.pendingLevel = n
+                    Logger.log("  同步：結果畫面 → 按主要按鈕 ${p.b}" + (if (n != null) "（Level $n）" else ""))
+                    tap(p.b.cx * k, p.b.cy * k)
+                    Thread.sleep(2500)
+                    setBtn("■")
+                    return n != null
+                }
+                Screens.Scene.POPUP -> if (act(2000)) {
+                    val x = Screens.dialogClose(s.img)!!
+                    Logger.log("  同步：遊戲彈窗 → 點 X (${x.x},${x.y})")
+                    tap(x.x * k, x.y * k); lastAct = System.currentTimeMillis()
+                }
+                Screens.Scene.BLACK, Screens.Scene.OTHER -> {}
             }
-            if (Vision.trayVisible(s.img)) {
-                // 還在關卡裡（返回鍵沒反應）：再按一次，最多 3 次
-                if (backs < 3) { backs++; tap(50f * k, 108f * k); Thread.sleep(2000) } else Thread.sleep(700)
-                continue
-            }
-            // 確認離開之類的對話框：只有一個主要按鈕就按它
-            val p = Screens.primaryButton(s.img)
-            if (p != null) { Logger.log("  同步：按對話框按鈕 ${p.b}"); tap(p.b.cx * k, p.b.cy * k); Thread.sleep(1500) }
-            else Thread.sleep(700)
+            Thread.sleep(500)
         }
         shoot()?.let { Logger.saveImg(it.img, "sync_fail") }
-        Logger.log("  同步關卡：20 秒內沒有回到首頁，照常繼續（截圖 sync_fail）")
+        Logger.log("  同步關卡：40 秒內沒有回到首頁，照常繼續（最後的畫面＝${prev?.label}，截圖 sync_fail）")
         setBtn("■")
         return false
     }
@@ -904,6 +974,8 @@ class BotService : AccessibilityService() {
         val dialogTaps = HashMap<Long, Int>()        // 彈窗 X 每個位置點過幾次
         var oosIgnoredWarn = 0L
         var blackSeenAt = 0L          // v2.8：截圖開始全黑的時間（受保護的廣告視窗）
+        var lastScene: Screens.Scene? = null   // v2.9：非關卡畫面的分類（換了才記 log）
+        var lastDialogX = 0L
         memTiles.reset()
         while (running && loopGen.get() == gen) {
           try {
@@ -1291,12 +1363,28 @@ class BotService : AccessibilityService() {
                         memTiles.reset()
                     } else Logger.log("（離開關卡畫面，但這一關最多只有 $levelPeak 張牌、點了 $levelTaps 次 → 不算過關）")
                 }
+                // v2.9：畫面分類（首頁、離開對話框、關卡選單…），換了畫面就記一行 log
+                val scene = Screens.scene(s.img)
+                if (scene == Screens.Scene.HOME || scene == Screens.Scene.QUIT || scene == Screens.Scene.OPTIONS) ads.noteGameShown(System.currentTimeMillis())
+                if (scene != lastScene) { Logger.log("#$step 畫面：${lastScene?.label ?: "—"} → ${scene.label}"); lastScene = scene }
+                // v2.9（使用者 12/07：卡在首頁的「Quit / Are you sure you want to quit?」）：首頁按到系統返回鍵就會跳出來。
+                // 只點右上角 X，絕不按 Quit；關卡選單（Options）不是我們打開的 → 也點 X 關掉。
+                if ((scene == Screens.Scene.QUIT || scene == Screens.Scene.OPTIONS) && System.currentTimeMillis() - lastDialogX > 1500) {
+                    val x = if (scene == Screens.Scene.QUIT) Screens.quitDialog(s.img)!! else Screens.options(s.img)!!.close
+                    step++
+                    Logger.log("#$step ${scene.label} → 點右上角 X (${x.x},${x.y})${if (scene == Screens.Scene.QUIT) "（不按 Quit）" else ""} 截圖=${Logger.saveFrame(step, s.img)}")
+                    tap(x.x * s.k, x.y * s.k)
+                    lastDialogX = System.currentTimeMillis(); prevSig = null; idle++
+                    setBtn("■ 關對話框")
+                    Thread.sleep(1200)
+                    continue
+                }
                 // v2.1：過關後的結果畫面（Brilliant!）、Daily Victories、首頁「Level N」都只有一個主要按鈕 → 按它進下一關。
                 // v2.2（測試者 12/04「level 沒有按」）：首頁的橘色「Level N」只要畫面穩定 2 輪就按，不必剛過關（例如從首頁啟動、
                 // 或中途回到首頁）；綠色按鈕（結果畫面、OK）不是剛過關時要等 8 輪（約 6 秒以上）才按。
                 val now = System.currentTimeMillis()
                 val p = if (prefs().getBoolean("autoNext", true)) Screens.primaryButton(s.img) else null
-                val allow = p != null && (postWin || (p.kind == Screens.Kind.ORANGE && idle >= 2) || (p.kind == Screens.Kind.GREEN && idle >= 8))
+                val allow = p != null && (postWin || scene == Screens.Scene.HOME || (p.kind == Screens.Kind.ORANGE && idle >= 2) || (p.kind == Screens.Kind.GREEN && idle >= 8))
                 if (p != null && allow && primaryTaps < 8 && now - lastPrimaryTap > 2500) {
                     step++
                     val fname = Logger.saveFrame(step, s.img)
@@ -1337,7 +1425,11 @@ class BotService : AccessibilityService() {
                     step++
                     val fname = Logger.saveFrame(step, s.img)
                     nonLevelActAt = now
-                    if (nonLevelBacks < 2) {
+                    if (scene == Screens.Scene.HOME || scene == Screens.Scene.QUIT || scene == Screens.Scene.OPTIONS) {
+                        // v2.9：首頁按返回鍵 = 跳出「確定要離開遊戲？」；遊戲自己的對話框用 X 關。這裡不按返回鍵
+                        Logger.log("#$step 非關卡畫面 ${stuckFor / 1000} 秒沒有進展，畫面是${scene.label} → 不按返回鍵（會跳出離開遊戲對話框）截圖=$fname")
+                        if (scene == Screens.Scene.HOME) primaryTaps = 0
+                    } else if (nonLevelBacks < 2) {
                         nonLevelBacks++
                         Logger.log("#$step 非關卡畫面 ${stuckFor / 1000} 秒沒有進展 → 按返回鍵（第 $nonLevelBacks 次）截圖=$fname")
                         performGlobalAction(GLOBAL_ACTION_BACK)
@@ -1360,6 +1452,7 @@ class BotService : AccessibilityService() {
                 continue
             }
             nonLevelSince = 0L; nonLevelBacks = 0
+            if (lastScene != null && lastScene != Screens.Scene.LEVEL) { Logger.log("畫面：${lastScene!!.label} → 關卡"); lastScene = Screens.Scene.LEVEL }
             if (idle > 0) {
                 idle = 0; setBtn("■")
                 val wasWin = wonLast || stats.pendingLevel != null
@@ -1389,7 +1482,8 @@ class BotService : AccessibilityService() {
             dialogTaps.clear()
 
             // v2.7：開始時就在關卡中（或按了 ⟳）→ 重開 → 回首頁 → 重新進入：盤面從頭開始、從首頁讀出關卡編號
-            val doSync = syncRequested || (startCheck && prefs().getBoolean(SYNC_KEY, true))
+            // v2.9：不知道第幾關（中途開始）時一定要同步，不看設定
+            val doSync = syncRequested || (startCheck && (prefs().getBoolean(SYNC_KEY, true) || stats.level == null))
             startCheck = false
             if (doSync) {
                 syncRequested = false
