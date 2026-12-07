@@ -66,4 +66,16 @@ class V29Test {
         }
         assertNotNull(Screens.dialogClose(v29("quit_dialog.jpg")))
     }
+
+    /**
+     * v2.10（12/07 log 085107）：一開始就全黑（遊戲自己的視窗截不到），只看得到我們的面板和控制列。
+     * 舊的 looksBlank 被面板的字擋住（不成立）→ 改用無障礙截圖的後備從沒啟動；AdX.blackout 認得出來。
+     */
+    @Test fun blackWithOverlay_isBlackout() {
+        val b = ImageIO.read(File("src/test/resources/v29/game_black_start.jpg"))
+        val raw = Img(b.width, b.height, b.getRGB(0, 0, b.width, b.height, null, 0, b.width))
+        assertTrue(AdX.blackout(raw))
+        assertTrue("舊的判斷被面板擋住（記錄 v2.9 的錯誤）", !raw.looksBlank())
+        assertEquals(Screens.Scene.BLACK, Screens.scene(v29("game_black_start.jpg")))
+    }
 }

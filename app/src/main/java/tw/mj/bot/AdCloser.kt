@@ -237,6 +237,13 @@ class AdCloser(private val svc: AccessibilityService) {
         if (ctx == Ctx.STORE) return storeStep(now)
         // v2.8：截圖全黑 → 受保護的廣告視窗還在（活動事件可能已經說「遊戲在前景」）
         blackNow = img != null && AdX.blackout(img)
+        // v2.10：全黑但最上層只有遊戲自己的畫面 → 不是廣告（不盲點、不按返回鍵），交回主迴圈處理（重開遊戲）
+        if (blackNow && gameWindowOnly() != null) {
+            blackNow = false; blackUntil = 0L
+            if (now - lastGameShownLog > 5000) { lastGameShownLog = now; BotLog.add("AD: screen is black but the top window is only the game's own view -> not an ad") }
+            noteGameShown(now)
+            return 600
+        }
         if (blackNow) noteBlackout(now)
         storeBacks = 0
         // v2.6：會自動隱藏的跳過鈕要第一時間點：沒有動作時每 0.6 秒看一次（舊版 1.2 秒），點過之後等 1.3 秒看結果
@@ -454,6 +461,44 @@ class AdCloser(private val svc: AccessibilityService) {
      * Jelly Busters gameplay video, the picture looked like the game, the bot trusted the picture and tapped 3 times
      * inside the ad (each opened the Play Store). An ad window has a big WebView/VideoView or a close/skip/CTA node.
      */
+    /**
+     * v2.10（12/07 log 085107）：畫面全黑時，最上層的應用程式視窗是不是「只有遊戲自己的畫面」：
+     * 屬於遊戲套件、前景活動不是廣告活動、整棵樹沒有任何文字或可點的小元件（Unity 遊戲只有一個 SurfaceView「Game view」）。
+     * 是 → 回傳說明（全黑是遊戲自己的視窗截不到，不是廣告）；不是或讀不到 → null。
+     */
+    fun gameWindowOnly(): String? = try {
+        val own = svc.packageName
+        var top: AccessibilityNodeInfo? = null
+        for (w in svc.windows.sortedByDescending { it.layer }) {
+            if (w.type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+            val r = w.root ?: continue
+            val p = r.packageName?.toString() ?: continue
+            if (p == own || p == SYSTEMUI) continue
+            top = r; break
+        }
+        val root = top
+        val pkg = root?.packageName?.toString() ?: ""
+        val isGamePkg = pkg.isNotEmpty() && (pkg == gamePkg || (gamePkg.isEmpty() && pkg == fgPkg && pkg.contains("mahjong", ignoreCase = true)))
+        if (root == null || !isGamePkg || AD_CLASS.containsMatchIn(fgCls) || (gameCls.isNotEmpty() && fgPkg == gamePkg && fgCls != gameCls && gameCls.isNotEmpty())) null
+        else {
+            val area = screenW().toLong() * screenH()
+            var count = 0; var surface = false; var other = false
+            val q = ArrayDeque<AccessibilityNodeInfo>(); q += root
+            while (q.isNotEmpty() && count < 200 && !other) {
+                val n = q.removeFirst(); count++
+                val cls = n.className?.toString() ?: ""
+                if (cls.contains("SurfaceView")) surface = true
+                val txt = n.text?.toString()?.trim() ?: ""
+                val cd = n.contentDescription?.toString()?.trim() ?: ""
+                if (txt.isNotEmpty() || (cd.isNotEmpty() && !cd.equals("Game view", ignoreCase = true))) other = true
+                val r = Rect(); n.getBoundsInScreen(r)
+                if (n.isClickable && r.width().toLong() * r.height() < area / 2) other = true
+                for (i in 0 until n.childCount) n.getChild(i)?.let { q += it }
+            }
+            if (!other && surface && count <= 30) "${fgCls.substringAfterLast('.')}，只有遊戲畫面 $count 個節點" else null
+        }
+    } catch (_: Throwable) { null }
+
     fun adSurfaceShowing(): Boolean? {
         val root = rootOfApp() ?: return null
         val area = screenW().toLong() * screenH()

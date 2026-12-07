@@ -68,6 +68,8 @@ class BotService : AccessibilityService() {
         const val PANEL_KEY = "panel"
         /** v2.7 設定鍵：開始時若在關卡中，先重開 → 回首頁 → 重新進入（確定關卡編號、乾淨的盤面） */
         const val SYNC_KEY = "syncOnStart"
+        /** v2.10：Vita Mahjong 的套件名稱（還沒進過關卡、不知道遊戲是哪個 App 時用） */
+        const val GAME_PKG = "com.vitastudio.mahjong"
         /** v2.7 設定鍵：使用者指定的目前關卡（下次開始時套用一次） */
         const val LEVEL_KEY = "levelOverride"
 
@@ -543,20 +545,27 @@ class BotService : AccessibilityService() {
      * 改用無障礙截圖 2 分鐘，並在 log 說明。
      */
     private var projBlank = 0
+    private var bothBlackLog = 0L
     private var preferA11yUntil = 0L
     private fun fullImg(): Img? {
         val cap = CaptureService.instance
         if (cap != null && System.currentTimeMillis() >= preferA11yUntil) {
             val g = cap.grab()
             if (g != null) {
-                if (!g.looksBlank()) { projBlank = 0; return g }
+                // v2.10（12/07 log 085107）：我們自己的資訊面板和控制列也會被截進來，舊的 looksBlank（整張 20×20 取樣）
+                // 因此永遠不成立 → 這條後備從沒啟動過。改成「畫面中段全黑」（AdX.blackout，避開面板和控制列）。
+                if (!g.looksBlank() && !AdX.blackout(g)) { projBlank = 0; return g }
                 if (++projBlank < 8) return g         // 廣告載入、轉場時短暫全黑是正常的
                 projBlank = 0
                 val a = a11yImg()
-                if (a != null && !a.looksBlank()) {
-                    preferA11yUntil = System.currentTimeMillis() + 120_000
-                    Logger.log("螢幕擷取連續 8 張全黑，無障礙截圖卻正常 → 2 分鐘內改用無障礙截圖（螢幕共用可能被系統遮擋；vivo 請在通知欄按「繼續共用」）")
+                if (a != null && !a.looksBlank() && !AdX.blackout(a)) {
+                    preferA11yUntil = System.currentTimeMillis() + 600_000
+                    Logger.log("螢幕擷取連續 8 張全黑，無障礙截圖卻正常 → 10 分鐘內改用無障礙截圖（螢幕共用可能被系統遮擋；vivo 請在通知欄按「繼續共用」）")
                     return a
+                }
+                if (a != null && System.currentTimeMillis() - bothBlackLog > 60_000) {
+                    bothBlackLog = System.currentTimeMillis()
+                    Logger.log("螢幕擷取和無障礙截圖都是全黑（只看得到我們自己的面板）→ 最上層的視窗受保護（廣告，或遊戲自己的畫面）")
                 }
                 return g
             }
@@ -604,7 +613,8 @@ class BotService : AccessibilityService() {
      * hard = 先結束遊戲工作中的所有畫面（包括卡住的廣告畫面）再開。30 分鐘內最多 6 次。
      */
     private fun relaunchGame(hard: Boolean, why: String, gen: Int): Boolean {
-        val pkg = ads.gamePkg
+        // v2.10（12/07 08:50:19「還不知道遊戲是哪個 App」→ 不重開、一直按返回鍵）：還沒進過關卡時，用前景的遊戲套件
+        val pkg = ads.gamePkg.ifEmpty { ads.fgPkg.takeIf { it == GAME_PKG || it.contains("mahjong", ignoreCase = true) } ?: "" }
         if (pkg.isEmpty()) { Logger.log("想重新開啟遊戲（$why），但還不知道遊戲是哪個 App（要先進過一次關卡）"); return false }
         val now = System.currentTimeMillis()
         while (launchTimes.isNotEmpty() && now - launchTimes.first() > 30 * 60_000L) launchTimes.removeFirst()
@@ -974,6 +984,7 @@ class BotService : AccessibilityService() {
         val dialogTaps = HashMap<Long, Int>()        // 彈窗 X 每個位置點過幾次
         var oosIgnoredWarn = 0L
         var blackSeenAt = 0L          // v2.8：截圖開始全黑的時間（受保護的廣告視窗）
+        var gameBlackRelaunches = 0   // v2.10：遊戲自己的畫面截不到 → 重開遊戲的次數（看到正常畫面就歸零）
         var lastScene: Screens.Scene? = null   // v2.9：非關卡畫面的分類（換了才記 log）
         var lastDialogX = 0L
         memTiles.reset()
@@ -1070,13 +1081,32 @@ class BotService : AccessibilityService() {
                 if (blackSeenAt == 0L) blackSeenAt = tb
                 if (tb - blackSeenAt >= 2500) {
                     step++
+                    val gw = ads.gameWindowOnly()
+                    if (gw != null) {
+                        // v2.10（12/07 log 085107：一開始就全黑，最上層只有遊戲的 Unity 畫面、沒有任何廣告元件；
+                        // 12/06 17:42 和 18:01 也一樣，遊戲被關掉重開後才恢復）：遊戲自己的視窗截不到，不是廣告。
+                        // 不盲點、不按返回鍵（在遊戲裡亂點、首頁按返回 = 離開對話框），直接把遊戲滑掉重開。
+                        Logger.log("#$step 畫面全黑 ${(tb - blackSeenAt) / 1000} 秒，但最上層是遊戲自己的畫面（$gw），沒有廣告 → 遊戲的畫面截不到 截圖=${Logger.saveFrame(step, s.img)}")
+                        blackSeenAt = 0L; prevSig = null
+                        if (gameBlackRelaunches < 2) {
+                            gameBlackRelaunches++
+                            Logger.log("=== 遊戲畫面截不到（第 $gameBlackRelaunches 次）→ 把遊戲從最近使用的 App 滑掉、重新開啟（12/06 就是這樣恢復的）")
+                            relaunchGame(true, "遊戲畫面截不到（全黑）", gen)
+                            nap(8000, gen)
+                        } else {
+                            stop("遊戲畫面截圖一直全黑，重開遊戲兩次都沒用。請手動把 Vita Mahjong 從最近使用的 App 滑掉、重新打開，再按 ▶（必要時重新允許螢幕擷取）")
+                            break
+                        }
+                        phases.add(PhaseClock.WAIT, tb - iterT0); phases.flushNoStep()
+                        continue
+                    }
                     Logger.log("#$step 畫面全黑 ${(tb - blackSeenAt) / 1000} 秒（受保護的廣告視窗蓋在遊戲上面；前景：${ads.fgCls.substringAfterLast('.')}）→ 當成廣告處理 截圖=${Logger.saveFrame(step, s.img)}")
                     ads.noteBlackout(tb)
                     blackSeenAt = 0L; prevSig = null
                     phases.add(PhaseClock.WAIT, tb - iterT0); phases.flushNoStep()
                     continue
                 }
-            } else blackSeenAt = 0L
+            } else { blackSeenAt = 0L; gameBlackRelaunches = 0 }
 
             // 等動畫結束（v2.1 加快但更嚴格）：
             //  - 點擊後先確認畫面「真的變了」（被點的牌飛走），最多等 1.5 秒；避免在動畫開始前就判讀而誤判「沒反應」。
