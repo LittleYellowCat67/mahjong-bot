@@ -3,25 +3,21 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <!-- 沿用 JellyBot：看得到遊戲 / 商店 / 瀏覽器的 activity 名稱（判斷廣告用） -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- v1.63: see the game / store / browser packages so their activity names can be resolved (ad detection) -->
     <queries>
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
         </intent>
-        <!-- v2.6：找出預設桌面（遊戲不在前景、停在桌面太久時把遊戲叫回來） -->
-        <intent>
-            <action android:name="android.intent.action.MAIN" />
-            <category android:name="android.intent.category.HOME" />
-        </intent>
     </queries>
 
     <application
-        android:label="MahjongBot"
-        android:theme="@android:style/Theme.Material.Light">
-        <activity
-            android:name=".MainActivity"
-            android:exported="true">
+        android:label="JellyBot"
+        android:icon="@drawable/ic_launcher"
+        android:allowBackup="false"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -33,15 +29,20 @@
             android:foregroundServiceType="mediaProjection" />
         <service
             android:name=".BotService"
-            android:exported="true"
-            android:label="MahjongBot"
+            android:exported="false"
+            android:label="JellyBot 自動點擊"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
                 <action android:name="android.accessibilityservice.AccessibilityService" />
             </intent-filter>
-            <meta-data
-                android:name="android.accessibilityservice"
-                android:resource="@xml/acc" />
+            <meta-data android:name="android.accessibilityservice" android:resource="@xml/accessibility_config" />
         </service>
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="com.mujie.jellybot.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/file_paths" />
+        </provider>
     </application>
 </manifest>

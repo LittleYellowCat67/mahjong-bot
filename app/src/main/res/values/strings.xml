@@ -1,4 +1,3 @@
-<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="acc_desc">截圖辨識 Vita 麻將盤面並自動點擊。</string>
+    <string name="a11y_desc">JellyBot 用來在 Jelly Busters 裡自動點擊果凍，並顯示浮動控制鈕。不會讀取其他 App 的內容。</string>
 </resources>
